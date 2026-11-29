@@ -9,29 +9,29 @@ jobs:
       run:
         working-directory: sdk
 
-    runs-on: beam-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     strategy:
       max-parallel: 4
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install uv
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Load cached venv
-        id: cached-dependencies
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
-          path: .venv
+          path: sdk/.venv
           key: venv-${{ runner.os }}-${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('**/uv.lock') }}
 
       - name: Install dependencies
@@ -49,22 +49,14 @@ jobs:
         run: make tests
 
   lint_and_test_go_pkg:
-    runs-on: beam-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Set up Go
-        uses: actions/setup-go@v3
+        uses: actions/setup-go@v5
         with:
-          go-version: "1.25.0"
-
-      - name: Cache Go modules
-        uses: actions/cache@v3
-        with:
-          path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
+          go-version-file: go.mod
 
       - name: Run Tests
         run: |
@@ -80,9 +72,9 @@ jobs:
           sudo /tmp/cachefs.test -test.v -test.run '^TestCacheFSProcessExitWithOpenFile$' -test.count=50
   
   verify_microvm_image_pin:
-    runs-on: beam-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Worker and GPU guest Dockerfiles pin matching microvm artifacts
         run: |
@@ -95,7 +87,8 @@ jobs:
 
       - name: SDK default GPU image matches its kernel and guest inputs
         run: |
-          export GPU_GUEST_IMAGE="public.ecr.aws/n4e0e1y0/beta9-microvm:$(hack/microvm-image-tag.sh nvidia)"
+          GPU_GUEST_IMAGE="public.ecr.aws/n4e0e1y0/beta9-microvm:$(hack/microvm-image-tag.sh nvidia)"
+          export GPU_GUEST_IMAGE
           python3 - <<'PY'
           import ast
           import os
@@ -109,14 +102,14 @@ jobs:
           PY
 
   verify_protobufs:
-    runs-on: beam-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Set up Go
-        uses: actions/setup-go@v3
+        uses: actions/setup-go@v5
         with:
-          go-version: "1.25.0"
+          go-version-file: go.mod
       
       - name: Install Protoc
         run: |
@@ -130,7 +123,7 @@ jobs:
           echo "PROTOC_INCLUDE_PATH=$protoc_dir/include" >> "$GITHUB_ENV"
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11.9"
       
