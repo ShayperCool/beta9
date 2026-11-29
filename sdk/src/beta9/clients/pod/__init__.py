@@ -4,7 +4,14 @@
 # This file has been @generated
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AsyncIterator, Dict, Iterator, List, Optional
+from typing import (
+    TYPE_CHECKING,
+    AsyncIterator,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+)
 
 import betterproto
 import grpc
@@ -12,6 +19,7 @@ from betterproto.grpcstub.grpcio_client import SyncServiceStub
 from betterproto.grpcstub.grpclib_server import ServiceBase
 
 from .. import types as _types__
+
 
 if TYPE_CHECKING:
     import grpclib.server
