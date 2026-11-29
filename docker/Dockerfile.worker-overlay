@@ -60,6 +60,7 @@ RUN cd /tmp && \
     install -m 0755 "goproc-${GOPROC_VERSION}-linux-${TARGETARCH}" /usr/local/bin/goproc && \
     rm goproc.sha256 "goproc-${GOPROC_VERSION}-linux-${TARGETARCH}"
 
+COPY LICENSE /usr/share/licenses/beta9/LICENSE
 COPY --link --from=binaries /out/ /usr/local/bin/
 COPY --link --from=microvm /microvm/bin/ /usr/local/bin/
 COPY --link --from=microvm /microvm/share/ /usr/local/share/beam/microvm/

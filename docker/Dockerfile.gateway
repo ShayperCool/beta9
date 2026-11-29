@@ -64,6 +64,7 @@ WORKDIR /workspace
 
 RUN apt-get autoclean
 
+COPY LICENSE /usr/share/licenses/beta9/LICENSE
 COPY --from=build /usr/local/bin/gateway /usr/local/bin/
 COPY --from=build /usr/local/bin/beam-agent /usr/local/bin/
 COPY --from=build /usr/local/bin/beam-agent-linux-amd64 /usr/local/bin/

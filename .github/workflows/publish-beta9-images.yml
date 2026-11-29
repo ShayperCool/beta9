@@ -1,0 +1,92 @@
+name: Publish fork images
+
+on:
+  push:
+    tags: ["beta9-images-*"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [beta9-gateway, beta9-worker]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - name: beta9-gateway
+            dockerfile: docker/Dockerfile.gateway
+            target: release
+          - name: beta9-worker
+            dockerfile: docker/Dockerfile.worker-overlay
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set the image reference
+        id: image
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+          IMAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          version=${GITHUB_REF_NAME#beta9-images-}
+          [[ "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,121}$ ]]
+          echo "ref=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE_NAME:$version-$IMAGE_ARCH" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: linux/${{ matrix.arch }}
+          push: true
+          tags: ${{ steps.image.outputs.ref }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+
+      - name: Verify the published manifest
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: docker buildx imagetools inspect "$IMAGE_REF"
+
+  publish_manifests:
+    needs: publish
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        name: [beta9-gateway, beta9-worker]
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish the multi-platform image
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+        run: |
+          version=${GITHUB_REF_NAME#beta9-images-}
+          ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE_NAME:$version"
+          docker buildx imagetools create --tag "$ref" "$ref-amd64" "$ref-arm64"
+          docker buildx imagetools inspect "$ref"
