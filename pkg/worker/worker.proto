@@ -20,6 +20,8 @@ service ContainerService {
       returns (gateway.SyncContainerWorkspaceResponse) {}
   rpc ContainerSandboxExec(ContainerSandboxExecRequest)
       returns (ContainerSandboxExecResponse) {}
+  rpc ContainerSandboxExecStream(ContainerSandboxExecRequest)
+      returns (stream ContainerSandboxExecEvent) {}
   rpc ContainerSandboxStatus(ContainerSandboxStatusRequest)
       returns (ContainerSandboxStatusResponse) {}
   rpc ContainerSandboxStdout(ContainerSandboxStdoutRequest)
@@ -343,4 +345,13 @@ message ContainerTunnelRequest {
 message ContainerTunnelResponse {
   bytes output = 1;
   bool output_eof = 2;
+}
+
+message ContainerSandboxExecEvent {
+  oneof event {
+    int32 pid = 1;
+    bytes stdout = 2;
+    bytes stderr = 3;
+    int32 exit_code = 4;
+  }
 }

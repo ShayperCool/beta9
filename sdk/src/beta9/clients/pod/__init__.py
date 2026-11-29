@@ -4,12 +4,7 @@
 # This file has been @generated
 
 from dataclasses import dataclass
-from typing import (
-    TYPE_CHECKING,
-    Dict,
-    List,
-    Optional,
-)
+from typing import TYPE_CHECKING, AsyncIterator, Dict, Iterator, List, Optional
 
 import betterproto
 import grpc
@@ -17,7 +12,6 @@ from betterproto.grpcstub.grpcio_client import SyncServiceStub
 from betterproto.grpcstub.grpclib_server import ServiceBase
 
 from .. import types as _types__
-
 
 if TYPE_CHECKING:
     import grpclib.server
@@ -386,6 +380,19 @@ class PodSandboxListUrlsResponse(betterproto.Message):
     error_msg: str = betterproto.string_field(3)
 
 
+@dataclass(eq=False, repr=False)
+class PodSandboxExecEvent(betterproto.Message):
+    """
+    A stream starts with the PID and ends with the exit code. Output is bytes so
+     a chunk may end in the middle of a UTF-8 character.
+    """
+
+    pid: int = betterproto.int32_field(1, group="event")
+    stdout: bytes = betterproto.bytes_field(2, group="event")
+    stderr: bytes = betterproto.bytes_field(3, group="event")
+    exit_code: int = betterproto.int32_field(4, group="event")
+
+
 class PodServiceStub(SyncServiceStub):
     def create_pod(self, create_pod_request: "CreatePodRequest") -> "CreatePodResponse":
         return self._unary_unary(
@@ -402,6 +409,16 @@ class PodServiceStub(SyncServiceStub):
             PodSandboxExecRequest,
             PodSandboxExecResponse,
         )(pod_sandbox_exec_request)
+
+    def sandbox_exec_stream(
+        self, pod_sandbox_exec_request: "PodSandboxExecRequest"
+    ) -> Iterator["PodSandboxExecEvent"]:
+        for response in self._unary_stream(
+            "/pod.PodService/SandboxExecStream",
+            PodSandboxExecRequest,
+            PodSandboxExecEvent,
+        )(pod_sandbox_exec_request):
+            yield response
 
     def sandbox_status(
         self, pod_sandbox_status_request: "PodSandboxStatusRequest"

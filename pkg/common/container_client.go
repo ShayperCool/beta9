@@ -30,7 +30,12 @@ const (
 
 	// A worker restart kills the cached channel's connection; the RPC that
 	// finds out fails with Unavailable while the channel reconnects.
-	containerClientRetryPolicy = `{"methodConfig":[{"name":[{}],"retryPolicy":{"maxAttempts":3,"initialBackoff":"0.05s","maxBackoff":"0.5s","backoffMultiplier":2,"retryableStatusCodes":["UNAVAILABLE"]}}]}`
+	// A streaming exec can start before the first response reaches the gateway.
+	// Exclude it from configured retries so a disconnect cannot run it twice.
+	containerClientRetryPolicy = `{"methodConfig":[
+		{"name":[{"service":"container.ContainerService","method":"ContainerSandboxExecStream"}]},
+		{"name":[{}],"retryPolicy":{"maxAttempts":3,"initialBackoff":"0.05s","maxBackoff":"0.5s","backoffMultiplier":2,"retryableStatusCodes":["UNAVAILABLE"]}}
+	]}`
 )
 
 type ContainerClientDialer func(context.Context, string) (net.Conn, error)
@@ -166,6 +171,10 @@ func (c *ContainerClient) SandboxExecContext(ctx context.Context, containerId, c
 		return resp, err
 	}
 	return resp, nil
+}
+
+func (c *ContainerClient) SandboxExecStream(ctx context.Context, in *pb.ContainerSandboxExecRequest) (pb.ContainerService_ContainerSandboxExecStreamClient, error) {
+	return c.client.ContainerSandboxExecStream(ctx, in)
 }
 
 func (c *ContainerClient) SandboxListExposedPorts(containerId string) (*pb.ContainerSandboxListExposedPortsResponse, error) {

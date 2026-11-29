@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,8 +18,11 @@ import (
 	"github.com/beam-cloud/beta9/pkg/repository"
 	"github.com/beam-cloud/beta9/pkg/types"
 	pb "github.com/beam-cloud/beta9/proto"
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -191,6 +196,89 @@ func TestSandboxExecRequiresAuth(t *testing.T) {
 		t.Fatalf("SandboxExec() error = %v, want unauthenticated", err)
 	}
 }
+
+type sandboxExecStreamTestWorker struct {
+	pb.UnimplementedContainerServiceServer
+}
+
+func (sandboxExecStreamTestWorker) ContainerSandboxExecStream(in *pb.ContainerSandboxExecRequest, stream pb.ContainerService_ContainerSandboxExecStreamServer) error {
+	if in.Cmd == "legacy" {
+		return status.Error(codes.Unimplemented, "old worker")
+	}
+	for _, event := range []*pb.ContainerSandboxExecEvent{
+		{Event: &pb.ContainerSandboxExecEvent_Pid{Pid: 42}},
+		{Event: &pb.ContainerSandboxExecEvent_Stdout{Stdout: []byte{0x00, 0xff}}},
+		{Event: &pb.ContainerSandboxExecEvent_ExitCode{ExitCode: 0}},
+	} {
+		if err := stream.Send(event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestSandboxExecStreamHTTP(t *testing.T) {
+	workerListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	workerServer := grpc.NewServer()
+	pb.RegisterContainerServiceServer(workerServer, sandboxExecStreamTestWorker{})
+	go workerServer.Serve(workerListener)
+	t.Cleanup(workerServer.Stop)
+
+	const workspaceID = "stream-workspace"
+	service := &GenericPodService{containerRepo: &sandboxReconnectTestRepository{
+		container: &types.ContainerState{ContainerId: "sandbox", WorkspaceId: workspaceID},
+		address:   workerListener.Addr().String(),
+	}}
+	t.Cleanup(func() {
+		service.clientCache.Range(func(_, value any) bool {
+			_ = value.(*common.ContainerClient).Close()
+			return true
+		})
+	})
+
+	gatewayListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	gatewayServer := grpc.NewServer(grpc.StreamInterceptor(func(_ any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		return handler(service, sandboxStreamAuth{stream, auth.ContextWithAuthInfo(stream.Context(), &auth.AuthInfo{
+			Workspace: &types.Workspace{ExternalId: workspaceID}, Token: &types.Token{Key: "test"},
+		})})
+	}))
+	pb.RegisterPodServiceServer(gatewayServer, service)
+	go gatewayServer.Serve(gatewayListener)
+	t.Cleanup(gatewayServer.Stop)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mux := runtime.NewServeMux()
+	require.NoError(t, pb.RegisterPodServiceHandlerFromEndpoint(ctx, mux, gatewayListener.Addr().String(), []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}))
+	for _, tc := range []struct {
+		command string
+		code    int
+		frames  []string
+	}{
+		{"run", http.StatusOK, []string{`{"result":{"pid":42}}`, `{"result":{"stdout":"AP8="}}`, `{"result":{"exitCode":0}}`}},
+		{"legacy", http.StatusNotImplemented, []string{`{"error":{"code":12,"message":"old worker","details":[]}}`}},
+	} {
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest("POST", "/pods/sandbox/exec/stream", strings.NewReader(fmt.Sprintf(`{"command":%q}`, tc.command))).WithContext(ctx)
+		request.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(response, request)
+		require.Equal(t, tc.code, response.Code, response.Body.String())
+		frames := strings.Split(strings.TrimSpace(response.Body.String()), "\n")
+		require.Len(t, frames, len(tc.frames))
+		for i, expected := range tc.frames {
+			require.JSONEq(t, expected, frames[i])
+		}
+	}
+}
+
+type sandboxStreamAuth struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s sandboxStreamAuth) Context() context.Context { return s.ctx }
 
 type sandboxBackendRepository struct {
 	repository.BackendRepository

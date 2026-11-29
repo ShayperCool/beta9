@@ -28,6 +28,7 @@ const (
 	ContainerService_ContainerSnapshotDisks_FullMethodName                   = "/container.ContainerService/ContainerSnapshotDisks"
 	ContainerService_ContainerSyncWorkspace_FullMethodName                   = "/container.ContainerService/ContainerSyncWorkspace"
 	ContainerService_ContainerSandboxExec_FullMethodName                     = "/container.ContainerService/ContainerSandboxExec"
+	ContainerService_ContainerSandboxExecStream_FullMethodName               = "/container.ContainerService/ContainerSandboxExecStream"
 	ContainerService_ContainerSandboxStatus_FullMethodName                   = "/container.ContainerService/ContainerSandboxStatus"
 	ContainerService_ContainerSandboxStdout_FullMethodName                   = "/container.ContainerService/ContainerSandboxStdout"
 	ContainerService_ContainerSandboxStderr_FullMethodName                   = "/container.ContainerService/ContainerSandboxStderr"
@@ -61,6 +62,7 @@ type ContainerServiceClient interface {
 	ContainerSnapshotDisks(ctx context.Context, in *ContainerSnapshotDisksRequest, opts ...grpc.CallOption) (*ContainerSnapshotDisksResponse, error)
 	ContainerSyncWorkspace(ctx context.Context, in *SyncContainerWorkspaceRequest, opts ...grpc.CallOption) (*SyncContainerWorkspaceResponse, error)
 	ContainerSandboxExec(ctx context.Context, in *ContainerSandboxExecRequest, opts ...grpc.CallOption) (*ContainerSandboxExecResponse, error)
+	ContainerSandboxExecStream(ctx context.Context, in *ContainerSandboxExecRequest, opts ...grpc.CallOption) (ContainerService_ContainerSandboxExecStreamClient, error)
 	ContainerSandboxStatus(ctx context.Context, in *ContainerSandboxStatusRequest, opts ...grpc.CallOption) (*ContainerSandboxStatusResponse, error)
 	ContainerSandboxStdout(ctx context.Context, in *ContainerSandboxStdoutRequest, opts ...grpc.CallOption) (*ContainerSandboxStdoutResponse, error)
 	ContainerSandboxStderr(ctx context.Context, in *ContainerSandboxStderrRequest, opts ...grpc.CallOption) (*ContainerSandboxStderrResponse, error)
@@ -214,6 +216,38 @@ func (c *containerServiceClient) ContainerSandboxExec(ctx context.Context, in *C
 		return nil, err
 	}
 	return out, nil
+}
+
+func (c *containerServiceClient) ContainerSandboxExecStream(ctx context.Context, in *ContainerSandboxExecRequest, opts ...grpc.CallOption) (ContainerService_ContainerSandboxExecStreamClient, error) {
+	stream, err := c.cc.NewStream(ctx, &ContainerService_ServiceDesc.Streams[2], ContainerService_ContainerSandboxExecStream_FullMethodName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &containerServiceContainerSandboxExecStreamClient{stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+type ContainerService_ContainerSandboxExecStreamClient interface {
+	Recv() (*ContainerSandboxExecEvent, error)
+	grpc.ClientStream
+}
+
+type containerServiceContainerSandboxExecStreamClient struct {
+	grpc.ClientStream
+}
+
+func (x *containerServiceContainerSandboxExecStreamClient) Recv() (*ContainerSandboxExecEvent, error) {
+	m := new(ContainerSandboxExecEvent)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func (c *containerServiceClient) ContainerSandboxStatus(ctx context.Context, in *ContainerSandboxStatusRequest, opts ...grpc.CallOption) (*ContainerSandboxStatusResponse, error) {
@@ -391,6 +425,7 @@ type ContainerServiceServer interface {
 	ContainerSnapshotDisks(context.Context, *ContainerSnapshotDisksRequest) (*ContainerSnapshotDisksResponse, error)
 	ContainerSyncWorkspace(context.Context, *SyncContainerWorkspaceRequest) (*SyncContainerWorkspaceResponse, error)
 	ContainerSandboxExec(context.Context, *ContainerSandboxExecRequest) (*ContainerSandboxExecResponse, error)
+	ContainerSandboxExecStream(*ContainerSandboxExecRequest, ContainerService_ContainerSandboxExecStreamServer) error
 	ContainerSandboxStatus(context.Context, *ContainerSandboxStatusRequest) (*ContainerSandboxStatusResponse, error)
 	ContainerSandboxStdout(context.Context, *ContainerSandboxStdoutRequest) (*ContainerSandboxStdoutResponse, error)
 	ContainerSandboxStderr(context.Context, *ContainerSandboxStderrRequest) (*ContainerSandboxStderrResponse, error)
@@ -442,6 +477,9 @@ func (UnimplementedContainerServiceServer) ContainerSyncWorkspace(context.Contex
 }
 func (UnimplementedContainerServiceServer) ContainerSandboxExec(context.Context, *ContainerSandboxExecRequest) (*ContainerSandboxExecResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ContainerSandboxExec not implemented")
+}
+func (UnimplementedContainerServiceServer) ContainerSandboxExecStream(*ContainerSandboxExecRequest, ContainerService_ContainerSandboxExecStreamServer) error {
+	return status.Errorf(codes.Unimplemented, "method ContainerSandboxExecStream not implemented")
 }
 func (UnimplementedContainerServiceServer) ContainerSandboxStatus(context.Context, *ContainerSandboxStatusRequest) (*ContainerSandboxStatusResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ContainerSandboxStatus not implemented")
@@ -676,6 +714,27 @@ func _ContainerService_ContainerSandboxExec_Handler(srv interface{}, ctx context
 		return srv.(ContainerServiceServer).ContainerSandboxExec(ctx, req.(*ContainerSandboxExecRequest))
 	}
 	return interceptor(ctx, in, info, handler)
+}
+
+func _ContainerService_ContainerSandboxExecStream_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ContainerSandboxExecRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(ContainerServiceServer).ContainerSandboxExecStream(m, &containerServiceContainerSandboxExecStreamServer{stream})
+}
+
+type ContainerService_ContainerSandboxExecStreamServer interface {
+	Send(*ContainerSandboxExecEvent) error
+	grpc.ServerStream
+}
+
+type containerServiceContainerSandboxExecStreamServer struct {
+	grpc.ServerStream
+}
+
+func (x *containerServiceContainerSandboxExecStreamServer) Send(m *ContainerSandboxExecEvent) error {
+	return x.ServerStream.SendMsg(m)
 }
 
 func _ContainerService_ContainerSandboxStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -1119,6 +1178,11 @@ var ContainerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "ContainerArchive",
 			Handler:       _ContainerService_ContainerArchive_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "ContainerSandboxExecStream",
+			Handler:       _ContainerService_ContainerSandboxExecStream_Handler,
 			ServerStreams: true,
 		},
 	},

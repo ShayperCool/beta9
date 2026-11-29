@@ -49,6 +49,8 @@ const (
 	sandboxProcessManagerReadyPollDelay = 25 * time.Millisecond
 	sandboxExecInlineWaitTimeout        = 750 * time.Millisecond
 	sandboxExecInlineWaitPollDelay      = 20 * time.Millisecond
+	sandboxExecStreamChunkSize          = 64 * 1024
+	sandboxExecStreamCleanupTimeout     = 3 * time.Second
 )
 
 // ContainerRuntimeServer is a runtime-agnostic container server that works with any OCI runtime
@@ -816,32 +818,40 @@ func waitForContainerRetry(ctx context.Context) error {
 // Sandbox methods follow (these are runtime-agnostic and work with the sandbox process manager)
 
 func (s *ContainerRuntimeServer) ContainerSandboxExec(ctx context.Context, in *pb.ContainerSandboxExecRequest) (*pb.ContainerSandboxExecResponse, error) {
+	instance, cmd, env, err := s.prepareSandboxExec(ctx, in)
+	if err != nil {
+		return &pb.ContainerSandboxExecResponse{ErrorMsg: err.Error()}, nil
+	}
+	return s.handleSandboxExec(ctx, in, instance, env, cmd, in.Cwd)
+}
+
+func (s *ContainerRuntimeServer) prepareSandboxExec(ctx context.Context, in *pb.ContainerSandboxExecRequest) (*ContainerInstance, []string, []string, error) {
 	parsedCmd, err := shlex.Split(in.Cmd)
 	if err != nil {
-		return &pb.ContainerSandboxExecResponse{Ok: false, ErrorMsg: err.Error()}, nil
+		return nil, nil, nil, err
 	}
 
 	instance, exists := s.containerInstances.Get(in.ContainerId)
 	if !exists {
-		return &pb.ContainerSandboxExecResponse{Ok: false, ErrorMsg: "Container not found"}, nil
+		return nil, nil, nil, errors.New("Container not found")
 	}
 
 	instance, err = s.waitForSandboxProcessManager(ctx, in.ContainerId, instance)
 	if err != nil {
-		return &pb.ContainerSandboxExecResponse{Ok: false, ErrorMsg: err.Error()}, nil
+		return nil, nil, nil, err
 	}
 
 	if err := waitForGuestDevices(ctx, in.ContainerId, instance); err != nil {
-		return &pb.ContainerSandboxExecResponse{Ok: false, ErrorMsg: err.Error()}, nil
+		return nil, nil, nil, err
 	}
 
 	if instance.Spec == nil || instance.Spec.Process == nil {
-		return &pb.ContainerSandboxExecResponse{Ok: false, ErrorMsg: "Container spec not ready"}, nil
+		return nil, nil, nil, errors.New("Container spec not ready")
 	}
 
 	if len(in.SecretBindings) > 0 {
 		if instance.Request == nil || s.containerNetworkManager == nil {
-			return &pb.ContainerSandboxExecResponse{Ok: false, ErrorMsg: "container network policy is unavailable"}, nil
+			return nil, nil, nil, errors.New("container network policy is unavailable")
 		}
 		instance.egressMu.Lock()
 		request := instance.Request.Clone()
@@ -853,7 +863,7 @@ func (s *ContainerRuntimeServer) ContainerSandboxExec(ctx context.Context, in *p
 			for _, host := range binding.Hosts {
 				if len(request.AllowList) > 0 && !common.HostPatternCovered(host, request.AllowList) {
 					instance.egressMu.Unlock()
-					return &pb.ContainerSandboxExecResponse{Ok: false, ErrorMsg: "secret host is not allowed by egress"}, nil
+					return nil, nil, nil, errors.New("secret host is not allowed by egress")
 				}
 			}
 			byName[binding.SecretName] = binding
@@ -868,7 +878,7 @@ func (s *ContainerRuntimeServer) ContainerSandboxExec(ctx context.Context, in *p
 		}
 		instance.egressMu.Unlock()
 		if err != nil {
-			return &pb.ContainerSandboxExecResponse{Ok: false, ErrorMsg: err.Error()}, nil
+			return nil, nil, nil, err
 		}
 	}
 	env := append([]string{}, instance.Spec.Process.Env...)
@@ -883,7 +893,82 @@ func (s *ContainerRuntimeServer) ContainerSandboxExec(ctx context.Context, in *p
 	}
 
 	log.Info().Str("container_id", in.ContainerId).Str("cmd", in.Cmd).Msg("running sandbox command")
-	return s.handleSandboxExec(ctx, in, instance, env, parsedCmd, in.Cwd)
+	return instance, parsedCmd, env, nil
+}
+
+func (s *ContainerRuntimeServer) ContainerSandboxExecStream(in *pb.ContainerSandboxExecRequest, stream pb.ContainerService_ContainerSandboxExecStreamServer) error {
+	ctx := stream.Context()
+	instance, cmd, env, err := s.prepareSandboxExec(ctx, in)
+	if err != nil {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	if len(cmd) == 0 {
+		return status.Error(codes.InvalidArgument, "command is empty")
+	}
+	client, err := s.newSandboxProcessManagerClient(ctx, in.ContainerId, instance)
+	if err != nil {
+		return status.Error(codes.Internal, err.Error())
+	}
+	defer client.Cleanup()
+	process, err := client.StreamExec(ctx, cmd, in.Cwd, env, true)
+	if err != nil {
+		return status.Error(codes.Internal, err.Error())
+	}
+	pid := int32(0)
+	defer func() {
+		if pid <= 0 {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxExecStreamCleanupTimeout)
+		defer cancel()
+		cleanupClient, err := newProcessManagerClient(cleanupCtx, instance)
+		if err == nil {
+			defer cleanupClient.Cleanup()
+			err = cleanupClient.Kill(int(pid))
+		}
+		if err != nil {
+			log.Debug().Err(err).Str("container_id", in.ContainerId).Int32("pid", pid).Msg("failed to clean up sandbox exec stream")
+		}
+	}()
+
+	for {
+		event, err := process.Recv()
+		if errors.Is(err, io.EOF) {
+			return status.Error(codes.DataLoss, "sandbox process manager stream closed before process exit")
+		}
+		if err != nil {
+			return status.Error(codes.Internal, err.Error())
+		}
+		if started := event.GetStarted(); started != nil {
+			pid = started.Pid
+			if err := stream.Send(&pb.ContainerSandboxExecEvent{Event: &pb.ContainerSandboxExecEvent_Pid{Pid: pid}}); err != nil {
+				return err
+			}
+		}
+		if chunk := event.GetChunk(); chunk != nil {
+			for start := 0; start < len(chunk.Data); start += sandboxExecStreamChunkSize {
+				data := chunk.Data[start:min(start+sandboxExecStreamChunkSize, len(chunk.Data))]
+				output := &pb.ContainerSandboxExecEvent{Event: &pb.ContainerSandboxExecEvent_Stdout{Stdout: data}}
+				if chunk.Stream == "stderr" {
+					output.Event = &pb.ContainerSandboxExecEvent_Stderr{Stderr: data}
+				}
+				if err := stream.Send(output); err != nil {
+					return err
+				}
+			}
+			if err := ackSandboxCommandChunk(process, chunk.Seq); err != nil {
+				return status.Error(codes.Internal, err.Error())
+			}
+		}
+		if exited := event.GetExited(); exited != nil {
+			pid = 0
+			s.clearSandboxProcessExited(in.ContainerId, exited.Pid)
+			if exited.ErrorMsg != "" {
+				return status.Error(codes.Internal, exited.ErrorMsg)
+			}
+			return stream.Send(&pb.ContainerSandboxExecEvent{Event: &pb.ContainerSandboxExecEvent_ExitCode{ExitCode: exited.ExitCode}})
+		}
+	}
 }
 
 // waitForGuestDevices holds a command back until the guest has its devices.

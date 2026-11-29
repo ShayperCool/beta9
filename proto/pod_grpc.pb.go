@@ -21,6 +21,7 @@ const _ = grpc.SupportPackageIsVersion7
 const (
 	PodService_CreatePod_FullMethodName                        = "/pod.PodService/CreatePod"
 	PodService_SandboxExec_FullMethodName                      = "/pod.PodService/SandboxExec"
+	PodService_SandboxExecStream_FullMethodName                = "/pod.PodService/SandboxExecStream"
 	PodService_SandboxStatus_FullMethodName                    = "/pod.PodService/SandboxStatus"
 	PodService_SandboxStdout_FullMethodName                    = "/pod.PodService/SandboxStdout"
 	PodService_SandboxStderr_FullMethodName                    = "/pod.PodService/SandboxStderr"
@@ -51,6 +52,7 @@ const (
 type PodServiceClient interface {
 	CreatePod(ctx context.Context, in *CreatePodRequest, opts ...grpc.CallOption) (*CreatePodResponse, error)
 	SandboxExec(ctx context.Context, in *PodSandboxExecRequest, opts ...grpc.CallOption) (*PodSandboxExecResponse, error)
+	SandboxExecStream(ctx context.Context, in *PodSandboxExecRequest, opts ...grpc.CallOption) (PodService_SandboxExecStreamClient, error)
 	SandboxStatus(ctx context.Context, in *PodSandboxStatusRequest, opts ...grpc.CallOption) (*PodSandboxStatusResponse, error)
 	SandboxStdout(ctx context.Context, in *PodSandboxStdoutRequest, opts ...grpc.CallOption) (*PodSandboxStdoutResponse, error)
 	SandboxStderr(ctx context.Context, in *PodSandboxStderrRequest, opts ...grpc.CallOption) (*PodSandboxStderrResponse, error)
@@ -99,6 +101,38 @@ func (c *podServiceClient) SandboxExec(ctx context.Context, in *PodSandboxExecRe
 		return nil, err
 	}
 	return out, nil
+}
+
+func (c *podServiceClient) SandboxExecStream(ctx context.Context, in *PodSandboxExecRequest, opts ...grpc.CallOption) (PodService_SandboxExecStreamClient, error) {
+	stream, err := c.cc.NewStream(ctx, &PodService_ServiceDesc.Streams[0], PodService_SandboxExecStream_FullMethodName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &podServiceSandboxExecStreamClient{stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+type PodService_SandboxExecStreamClient interface {
+	Recv() (*PodSandboxExecEvent, error)
+	grpc.ClientStream
+}
+
+type podServiceSandboxExecStreamClient struct {
+	grpc.ClientStream
+}
+
+func (x *podServiceSandboxExecStreamClient) Recv() (*PodSandboxExecEvent, error) {
+	m := new(PodSandboxExecEvent)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func (c *podServiceClient) SandboxStatus(ctx context.Context, in *PodSandboxStatusRequest, opts ...grpc.CallOption) (*PodSandboxStatusResponse, error) {
@@ -305,6 +339,7 @@ func (c *podServiceClient) SandboxListUrls(ctx context.Context, in *PodSandboxLi
 type PodServiceServer interface {
 	CreatePod(context.Context, *CreatePodRequest) (*CreatePodResponse, error)
 	SandboxExec(context.Context, *PodSandboxExecRequest) (*PodSandboxExecResponse, error)
+	SandboxExecStream(*PodSandboxExecRequest, PodService_SandboxExecStreamServer) error
 	SandboxStatus(context.Context, *PodSandboxStatusRequest) (*PodSandboxStatusResponse, error)
 	SandboxStdout(context.Context, *PodSandboxStdoutRequest) (*PodSandboxStdoutResponse, error)
 	SandboxStderr(context.Context, *PodSandboxStderrRequest) (*PodSandboxStderrResponse, error)
@@ -339,6 +374,9 @@ func (UnimplementedPodServiceServer) CreatePod(context.Context, *CreatePodReques
 }
 func (UnimplementedPodServiceServer) SandboxExec(context.Context, *PodSandboxExecRequest) (*PodSandboxExecResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SandboxExec not implemented")
+}
+func (UnimplementedPodServiceServer) SandboxExecStream(*PodSandboxExecRequest, PodService_SandboxExecStreamServer) error {
+	return status.Errorf(codes.Unimplemented, "method SandboxExecStream not implemented")
 }
 func (UnimplementedPodServiceServer) SandboxStatus(context.Context, *PodSandboxStatusRequest) (*PodSandboxStatusResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SandboxStatus not implemented")
@@ -453,6 +491,27 @@ func _PodService_SandboxExec_Handler(srv interface{}, ctx context.Context, dec f
 		return srv.(PodServiceServer).SandboxExec(ctx, req.(*PodSandboxExecRequest))
 	}
 	return interceptor(ctx, in, info, handler)
+}
+
+func _PodService_SandboxExecStream_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(PodSandboxExecRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(PodServiceServer).SandboxExecStream(m, &podServiceSandboxExecStreamServer{stream})
+}
+
+type PodService_SandboxExecStreamServer interface {
+	Send(*PodSandboxExecEvent) error
+	grpc.ServerStream
+}
+
+type podServiceSandboxExecStreamServer struct {
+	grpc.ServerStream
+}
+
+func (x *podServiceSandboxExecStreamServer) Send(m *PodSandboxExecEvent) error {
+	return x.ServerStream.SendMsg(m)
 }
 
 func _PodService_SandboxStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -955,6 +1014,12 @@ var PodService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _PodService_SandboxListUrls_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "SandboxExecStream",
+			Handler:       _PodService_SandboxExecStream_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "pod.proto",
 }

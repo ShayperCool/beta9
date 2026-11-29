@@ -237,6 +237,53 @@
         ]
       }
     },
+    "/pods/{containerId}/exec/stream": {
+      "post": {
+        "operationId": "PodService_SandboxExecStream",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/podPodSandboxExecEvent"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of podPodSandboxExecEvent"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "containerId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/PodServiceSandboxExecStreamBody"
+            }
+          }
+        ],
+        "tags": [
+          "PodService"
+        ]
+      }
+    },
     "/pods/{containerId}/files": {
       "get": {
         "operationId": "PodService_SandboxListFiles",
@@ -963,6 +1010,33 @@
         }
       }
     },
+    "PodServiceSandboxExecStreamBody": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "wait": {
+          "type": "boolean"
+        },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Secret names to resolve in the authenticated workspace."
+        }
+      }
+    },
     "PodServiceSandboxExposePortBody": {
       "type": "object",
       "properties": {
@@ -1205,6 +1279,28 @@
           "format": "byte"
         }
       }
+    },
+    "podPodSandboxExecEvent": {
+      "type": "object",
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "stdout": {
+          "type": "string",
+          "format": "byte"
+        },
+        "stderr": {
+          "type": "string",
+          "format": "byte"
+        },
+        "exitCode": {
+          "type": "integer",
+          "format": "int32"
+        }
+      },
+      "description": "A stream starts with the PID and ends with the exit code. Output is bytes so\na chunk may end in the middle of a UTF-8 character."
     },
     "podPodSandboxExecResponse": {
       "type": "object",

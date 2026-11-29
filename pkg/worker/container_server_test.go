@@ -2,9 +2,11 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -19,6 +21,8 @@ import (
 	"github.com/beam-cloud/beta9/pkg/types"
 	pb "github.com/beam-cloud/beta9/proto"
 	clipCommon "github.com/beam-cloud/clip/pkg/common"
+	goproc "github.com/beam-cloud/goproc/pkg"
+	goprocpb "github.com/beam-cloud/goproc/proto"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -878,6 +882,70 @@ func TestContainerSandboxExecWaitsForGuestDevices(t *testing.T) {
 
 	close(rt.devices)
 	require.Equal(t, "Container spec not ready", exec())
+}
+
+func TestContainerSandboxExecStreamExceedsUnaryLimit(t *testing.T) {
+	processListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	processServer := grpc.NewServer()
+	goprocpb.RegisterGoProcServer(processServer, &goproc.GoProcServer{})
+	go processServer.Serve(processListener)
+	t.Cleanup(processServer.Stop)
+
+	const containerID = "sandbox-stream"
+	worker := &ContainerRuntimeServer{containerInstances: common.NewSafeMap[*ContainerInstance]()}
+	worker.containerInstances.Set(containerID, &ContainerInstance{
+		Id:                         containerID,
+		SandboxProcessManagerReady: true,
+		ContainerAddressMap:        map[int32]string{types.WorkerSandboxProcessManagerPort: processListener.Addr().String()},
+		Spec:                       &specs.Spec{Process: &specs.Process{}},
+	})
+	workerListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	workerServer := grpc.NewServer(grpc.MaxSendMsgSize(gRPCMaxSendMsgSize))
+	pb.RegisterContainerServiceServer(workerServer, worker)
+	go workerServer.Serve(workerListener)
+	t.Cleanup(workerServer.Stop)
+	client, err := common.NewContainerClient(workerListener.Addr().String(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const outputSize = 17 * 1024 * 1024
+	stream, err := client.SandboxExecStream(ctx, &pb.ContainerSandboxExecRequest{
+		ContainerId: containerID, Cmd: fmt.Sprintf("sh -c 'head -c %d /dev/zero; printf problem >&2; exit 23'", outputSize),
+	})
+	require.NoError(t, err)
+	started, err := stream.Recv()
+	require.NoError(t, err)
+	require.Positive(t, started.GetPid())
+
+	stdout := sha256.New()
+	var stderr strings.Builder
+	bytesReceived := 0
+	for {
+		event, err := stream.Recv()
+		require.NoError(t, err)
+		switch data := event.Event.(type) {
+		case *pb.ContainerSandboxExecEvent_Stdout:
+			require.LessOrEqual(t, len(data.Stdout), sandboxExecStreamChunkSize)
+			bytesReceived += len(data.Stdout)
+			_, _ = stdout.Write(data.Stdout)
+		case *pb.ContainerSandboxExecEvent_Stderr:
+			stderr.Write(data.Stderr)
+		case *pb.ContainerSandboxExecEvent_ExitCode:
+			require.EqualValues(t, 23, data.ExitCode)
+			require.Equal(t, outputSize, bytesReceived)
+			require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(make([]byte, outputSize))), fmt.Sprintf("%x", stdout.Sum(nil)))
+			require.Equal(t, "problem", stderr.String())
+			_, err := stream.Recv()
+			require.ErrorIs(t, err, io.EOF)
+			return
+		default:
+			t.Fatalf("unexpected event %T", data)
+		}
+	}
 }
 
 func TestContainerSandboxStatusReportsPendingBeforeProcessManagerReady(t *testing.T) {

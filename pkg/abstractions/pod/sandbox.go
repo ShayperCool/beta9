@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"time"
@@ -88,6 +89,60 @@ func (s *GenericPodService) SandboxExec(ctx context.Context, in *pb.PodSandboxEx
 		Stdout:   resp.Stdout,
 		Stderr:   resp.Stderr,
 	}, nil
+}
+
+func (s *GenericPodService) SandboxExecStream(in *pb.PodSandboxExecRequest, stream pb.PodService_SandboxExecStreamServer) error {
+	ctx := stream.Context()
+	authInfo, ok := sandboxAuthInfoFromContext(ctx)
+	if !ok {
+		return status.Error(codes.Unauthenticated, "invalid or missing token")
+	}
+	env, bindings, err := s.sandboxExecEnvironment(ctx, authInfo.Workspace, in.Env, in.Secrets)
+	if err != nil {
+		log.Error().Err(err).Str("workspace_id", authInfo.Workspace.ExternalId).Msg("failed to resolve sandbox exec stream secrets")
+		return status.Error(codes.FailedPrecondition, "Failed to resolve secrets")
+	}
+	client, _, err := s.getClient(ctx, in.ContainerId, authInfo.Workspace.ExternalId)
+	if err != nil {
+		logSandboxConnectFailure(err, in.ContainerId)
+		return status.Error(codes.FailedPrecondition, sandboxExecFailureMessage(sandboxConnectionError{err: err}))
+	}
+	workerStream, err := client.SandboxExecStream(ctx, &pb.ContainerSandboxExecRequest{
+		ContainerId:    in.ContainerId,
+		Cmd:            in.Command,
+		Cwd:            in.Cwd,
+		Env:            env,
+		SecretBindings: types.SecretBindingsToProto(bindings),
+	})
+	if err != nil {
+		return err
+	}
+	for {
+		event, err := workerStream.Recv()
+		if errors.Is(err, io.EOF) {
+			return status.Error(codes.DataLoss, "sandbox exec stream closed before process exit")
+		}
+		if err != nil {
+			return err
+		}
+		response := &pb.PodSandboxExecEvent{}
+		switch value := event.Event.(type) {
+		case *pb.ContainerSandboxExecEvent_Pid:
+			response.Event = &pb.PodSandboxExecEvent_Pid{Pid: value.Pid}
+		case *pb.ContainerSandboxExecEvent_Stdout:
+			response.Event = &pb.PodSandboxExecEvent_Stdout{Stdout: value.Stdout}
+		case *pb.ContainerSandboxExecEvent_Stderr:
+			response.Event = &pb.PodSandboxExecEvent_Stderr{Stderr: value.Stderr}
+		case *pb.ContainerSandboxExecEvent_ExitCode:
+			response.Event = &pb.PodSandboxExecEvent_ExitCode{ExitCode: value.ExitCode}
+			return stream.Send(response)
+		default:
+			return status.Error(codes.DataLoss, "invalid sandbox exec stream event")
+		}
+		if err := stream.Send(response); err != nil {
+			return err
+		}
+	}
 }
 
 func (s *GenericPodService) sandboxExecEnvironment(

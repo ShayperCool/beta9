@@ -20,6 +20,12 @@ service PodService {
       body : "*"
     };
   }
+  rpc SandboxExecStream(PodSandboxExecRequest) returns (stream PodSandboxExecEvent) {
+    option (google.api.http) = {
+      post : "/pods/{container_id}/exec/stream"
+      body : "*"
+    };
+  }
   rpc SandboxStatus(PodSandboxStatusRequest)
       returns (PodSandboxStatusResponse) {
     option (google.api.http) = {
@@ -461,4 +467,15 @@ message PodSandboxListUrlsResponse {
   bool ok = 1;
   map<int32, string> urls = 2;
   string error_msg = 3;
+}
+
+// A stream starts with the PID and ends with the exit code. Output is bytes so
+// a chunk may end in the middle of a UTF-8 character.
+message PodSandboxExecEvent {
+  oneof event {
+    int32 pid = 1;
+    bytes stdout = 2;
+    bytes stderr = 3;
+    int32 exit_code = 4;
+  }
 }
