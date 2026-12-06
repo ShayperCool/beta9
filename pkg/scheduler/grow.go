@@ -62,7 +62,7 @@ func (s *Scheduler) workerSizeFor(pool *WorkerPool, request *types.ContainerRequ
 	return workerSize{
 		cpu:      max(size.cpu, s.config.Worker.DefaultWorkerCPURequest, sizing.DefaultWorkerCpu),
 		memory:   max(size.memory, s.config.Worker.DefaultWorkerMemoryRequest, sizing.DefaultWorkerMemory),
-		gpuCount: max(size.gpuCount, sizing.DefaultWorkerGpuCount),
+		gpuCount: max(pool.Config.GPUShareMultiplier.Physical(size.gpuCount), sizing.DefaultWorkerGpuCount),
 	}
 }
 

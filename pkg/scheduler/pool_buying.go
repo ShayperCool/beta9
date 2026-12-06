@@ -270,15 +270,19 @@ func (wpc *AgentWorkerPoolController) shortfall(waiting []MachineNeed, sizing *t
 	var short []MachineNeed
 	for _, need := range waiting {
 		cpu := wpc.workerPoolConfig.CPUShareMultiplier.Schedulable(need.CPU)
+		gpu := need.GPUShares
+		if gpu == 0 {
+			gpu = need.GPUCount
+		}
 		i := slices.IndexFunc(left, func(room *types.Worker) bool {
-			return room.FreeCpu >= cpu && room.FreeMemory >= need.Memory && room.FreeGpuCount >= need.GPUCount &&
+			return room.FreeCpu >= cpu && room.FreeMemory >= need.Memory && room.FreeGpuCount >= gpu &&
 				!(need.OnDemand && room.Preemptable)
 		})
 		if i < 0 {
 			short = append(short, need)
 			continue
 		}
-		left[i].FreeCpu, left[i].FreeMemory, left[i].FreeGpuCount = left[i].FreeCpu-cpu, left[i].FreeMemory-need.Memory, left[i].FreeGpuCount-need.GPUCount
+		left[i].FreeCpu, left[i].FreeMemory, left[i].FreeGpuCount = left[i].FreeCpu-cpu, left[i].FreeMemory-need.Memory, left[i].FreeGpuCount-gpu
 	}
 	if poolCapacityFromWorkers(left).belowMinimum(sizing) {
 		short = append(short, wpc.machineNeed(sizing.DefaultWorkerCpu, sizing.DefaultWorkerMemory, sizing.DefaultWorkerGpuCount))

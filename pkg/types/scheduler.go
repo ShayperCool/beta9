@@ -266,6 +266,49 @@ func (m CPUShareMultiplier) hundredths() int64 {
 	return int64(math.Round(float64(m) * 100))
 }
 
+const maxGPUShareMultiplier GPUShareMultiplier = 16
+
+// GPUShareMultiplier is the number of schedulable GPU shares a pool exposes
+// per physical GPU, where zero means 1 (exclusive GPU assignment). Values > 1
+// enable multi-container GPU sharing on each worker with per-share VRAM and
+// compute isolation enforced by libbeta9_vgpu.so.
+type GPUShareMultiplier uint32
+
+func (m GPUShareMultiplier) Validate() error {
+	if m == 0 || (m >= 1 && m <= maxGPUShareMultiplier) {
+		return nil
+	}
+	return fmt.Errorf("gpu share multiplier must be between 1 and %d, got %d", maxGPUShareMultiplier, m)
+}
+
+// Effective returns the number of shares per physical GPU (at least 1).
+func (m GPUShareMultiplier) Effective() uint32 {
+	if m < 1 || m > maxGPUShareMultiplier {
+		return 1
+	}
+	return uint32(m)
+}
+
+// Enabled reports whether GPU sharing (>1 share per physical GPU) is active.
+func (m GPUShareMultiplier) Enabled() bool {
+	return m.Effective() > 1
+}
+
+// Schedulable converts physical GPU count into schedulable GPU share units.
+func (m GPUShareMultiplier) Schedulable(physical uint32) uint32 {
+	return physical * m.Effective()
+}
+
+// Physical converts schedulable GPU share units into the physical GPU count
+// required to hold them, rounding up. It is the inverse of Schedulable.
+func (m GPUShareMultiplier) Physical(schedulable uint32) uint32 {
+	if schedulable == 0 {
+		return 0
+	}
+	eff := m.Effective()
+	return (schedulable + eff - 1) / eff
+}
+
 type ContainerStatus string
 
 const (

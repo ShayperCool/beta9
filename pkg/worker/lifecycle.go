@@ -2061,6 +2061,12 @@ func (s *Worker) spawn(request *types.ContainerRequest, spec *specs.Spec, output
 			}
 		}
 		spec.Process.Env = gpuManager.InjectAssignedEnvVars(spec.Process.Env, assignedDevices)
+		if sharer, ok := gpuManager.(SharedGPUConfigurator); ok {
+			if err := sharer.ConfigureSharedGPUContainer(containerId, spec); err != nil {
+				log.Error().Str("container_id", containerId).Err(err).Msg("failed to configure shared GPU isolation")
+				return
+			}
+		}
 	}
 
 	// Expose the bind ports

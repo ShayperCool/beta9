@@ -1066,6 +1066,10 @@ func agentWorkerSlotState(config types.AppConfig, agentState *model.AgentTokenSt
 		preemptable = poolConfig.Preemptable
 		cpuAffinityEnforced = &poolConfig.CPUAffinityEnforced
 	}
+	physicalGPUCount := agentState.GPUCount
+	if physicalGPUCount == 0 && !poolConfig.GPUShareMultiplier.Enabled() {
+		physicalGPUCount = worker.TotalGpuCount
+	}
 	return &model.AgentWorkerSlotState{
 		WorkerID:                  worker.Id,
 		WorkerTokenID:             tokenID,
@@ -1080,7 +1084,7 @@ func agentWorkerSlotState(config types.AppConfig, agentState *model.AgentTokenSt
 		CPU:                       firstNonZeroInt64(agentState.CPUMillicores, int64(agentState.CPUCount)*1000), // Physical, unlike the shared worker.TotalCpu.
 		Memory:                    worker.TotalMemory,
 		GPU:                       worker.Gpu,
-		GPUCount:                  worker.TotalGpuCount,
+		GPUCount:                  physicalGPUCount, // Physical, unlike the shared worker.TotalGpuCount.
 		GPUAssignment:             strings.Join(agentState.GPUIDs, ","),
 		NetworkPrefix:             common.WorkerNetworkPrefix(config.ClusterName, agentState.MachineID),
 		WorkerImage:               firstNonEmpty(agentState.WorkerImageOverride, agentWorkerImage(config)),
@@ -1196,6 +1200,7 @@ func agentPoolRuntimeConfigToProto(config *types.WorkerPoolConfig) *pb.AgentPool
 		DurableDisksPath:     config.DurableDisksPath,
 		ConfigGroup:          config.ConfigGroup,
 		GpuVirtualized:       config.GPUVirtualized,
+		GpuShareMultiplier:   uint32(config.GPUShareMultiplier),
 		Cache: &pb.AgentPoolCacheConfig{
 			Enabled: cacheEnabled,
 			Disk: &pb.AgentPoolCacheDiskConfig{

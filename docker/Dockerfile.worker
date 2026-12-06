@@ -182,6 +182,16 @@ EOT
 # ========================
 FROM ${MICROVM_IMAGE} AS microvm
 
+# libbeta9_vgpu.so (built on ubuntu:22.04/glibc 2.35 matching the worker image)
+# ========================
+FROM ubuntu:22.04 AS vgpu
+
+WORKDIR /src/vgpu
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev make
+COPY c/vgpu/Makefile c/vgpu/vgpu_internal.h c/vgpu/vgpu_core.c c/vgpu/vgpu_vulkan.c c/vgpu/vgpu_gl.c c/vgpu/vgpu_cuda.c c/vgpu/beta9_vgpu_layer.json ./
+RUN make OUT=/usr/local/lib/libbeta9_vgpu.so && \
+    install -D -m 0644 beta9_vgpu_layer.json /etc/vulkan/implicit_layer.d/beta9_vgpu_layer.json
+
 # beta9 worker
 # ========================
 FROM golang AS worker
@@ -404,9 +414,11 @@ COPY --from=gvisor /usr/local/bin/runsc /usr/local/bin/runsc
 COPY --from=qemu /usr/local/bin/qemu-storage-daemon /usr/bin/qemu-storage-daemon
 COPY --from=nvidia-container-toolkit /workspace/nvidia-container-runtime* /usr/bin/
 
-# LD_PRELOAD libraries
+# LD_PRELOAD libraries & Vulkan implicit layer manifest
 COPY ./bin/volume_cache_x86.so /usr/local/lib/volume_cache_x86.so
 COPY ./bin/volume_cache_arm.so /usr/local/lib/volume_cache_arm.so
+COPY --from=vgpu /usr/local/lib/libbeta9_vgpu.so /usr/local/lib/libbeta9_vgpu.so
+COPY --from=vgpu /etc/vulkan/implicit_layer.d/beta9_vgpu_layer.json /etc/vulkan/implicit_layer.d/beta9_vgpu_layer.json
 
 RUN if [ "$(uname -m)" = "x86_64" ]; then \
     cp /usr/local/lib/volume_cache_x86.so /usr/local/lib/volume_cache.so; \

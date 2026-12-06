@@ -534,7 +534,7 @@ func (wpc *AgentWorkerPoolController) machineWorkerSpec(machineID string, cpu, m
 		cpu:                  wpc.workerPoolConfig.CPUShareMultiplier.Schedulable(cpu),
 		memory:               memory,
 		gpu:                  gpu,
-		gpuCount:             gpuCount,
+		gpuCount:             wpc.workerPoolConfig.GPUShareMultiplier.Schedulable(gpuCount),
 		poolName:             wpc.poolName(),
 		poolSelector:         wpc.name,
 		machineID:            machineID,
@@ -644,11 +644,15 @@ func (wpc *AgentWorkerPoolController) buyMachine(needs ...MachineNeed) (*types.W
 // machineNeed is the machine that holds a worker of this size. A worker's
 // CPU is counted in schedulable millicores, a machine's in physical ones.
 func (wpc *AgentWorkerPoolController) machineNeed(cpu int64, memory int64, gpuCount uint32) MachineNeed {
-	return MachineNeed{
+	need := MachineNeed{
 		CPU:      wpc.workerPoolConfig.CPUShareMultiplier.Physical(cpu),
 		Memory:   memory,
-		GPUCount: gpuCount,
+		GPUCount: wpc.workerPoolConfig.GPUShareMultiplier.Physical(gpuCount),
 	}
+	if wpc.workerPoolConfig.GPUShareMultiplier.Enabled() {
+		need.GPUShares = gpuCount
+	}
+	return need
 }
 
 // bootingMachineWorker is the Pending worker for a machine that has been
@@ -747,9 +751,10 @@ type MachineOutlook struct {
 
 // MachineNeed is the capacity a new machine must have.
 type MachineNeed struct {
-	CPU      int64 // physical millicores
-	Memory   int64 // MiB
-	GPUCount uint32
+	CPU       int64  // physical millicores
+	Memory    int64  // MiB
+	GPUCount  uint32 // physical GPUs required to provision a machine
+	GPUShares uint32 `json:"gpu_shares,omitempty"` // schedulable GPU share units consumed on a worker (0 means GPUCount)
 	// OnDemand rules out a machine its provider may take back.
 	OnDemand bool
 	// HoursLost is how many hours of work are lost when one is taken back.

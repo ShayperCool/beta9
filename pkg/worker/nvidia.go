@@ -23,11 +23,43 @@ import (
 )
 
 const (
-	nvidiaDeviceKindPrefix     string = "nvidia.com/gpu"
-	nvidiaFirstDevice          string = nvidiaDeviceKindPrefix + "=0"
-	nvidiaCDIHookBinary        string = "nvidia-cdi-hook"
-	nvidiaCDIUpdateLdcacheHook string = "update-ldcache"
+	nvidiaDeviceKindPrefix          string = "nvidia.com/gpu"
+	nvidiaFirstDevice               string = nvidiaDeviceKindPrefix + "=0"
+	nvidiaCDIHookBinary             string = "nvidia-cdi-hook"
+	nvidiaCDIUpdateLdcacheHook      string = "update-ldcache"
+	defaultVGPULibraryPath          string = "/usr/local/lib/libbeta9_vgpu.so"
+	containerVGPULibraryPath        string = "/usr/local/lib/libbeta9_vgpu.so"
+	defaultVGPUVulkanLayerPath      string = "/etc/vulkan/implicit_layer.d/beta9_vgpu_layer.json"
+	containerVGPUVulkanLayerPath    string = "/etc/vulkan/implicit_layer.d/beta9_vgpu_layer.json"
+	defaultVGPUStateDir             string = "/tmp/beta9-vgpu"
+	containerVGPUStateMountPath     string = "/run/beta9-vgpu"
+	containerVGPUStateFilePath      string = "/run/beta9-vgpu/state.bin"
 )
+
+const beta9VulkanImplicitLayerJSON = `{
+    "file_format_version": "1.0.1",
+    "layers": [
+        {
+            "name": "VK_LAYER_BETA9_vgpu",
+            "type": "GLOBAL",
+            "library_path": "` + containerVGPULibraryPath + `",
+            "api_version": "1.4.0",
+            "implementation_version": "1",
+            "description": "Beta9 virtual GPU VRAM and graphics/compute isolation layer",
+            "functions": {
+                "vkGetInstanceProcAddr": "beta9_vkGetInstanceProcAddr",
+                "vkGetDeviceProcAddr": "beta9_vkGetDeviceProcAddr"
+            },
+            "enable_environment": {
+                "BETA9_VGPU_ENABLED": "1"
+            },
+            "disable_environment": {
+                "DISABLE_LAYER_BETA9_VGPU_1": "1"
+            }
+        }
+    ]
+}
+`
 
 var (
 	defaultContainerCudaVersion string   = "12.4"
@@ -43,7 +75,10 @@ var (
 		return cdi.Configure(cdi.WithSpecDirs(filepath.Dir(specPath)))
 	}
 	nvidiaCDIDeviceResolvable = func() bool {
-		return cdi.GetDefaultCache().GetDevice(nvidiaFirstDevice) != nil
+		cache := cdi.GetDefaultCache()
+		return cache.GetDevice(nvidiaFirstDevice) != nil ||
+			cache.GetDevice(nvidiaDeviceKindPrefix+"=0:0") != nil ||
+			cache.GetDevice(nvidiaDeviceKindPrefix+"=all") != nil
 	}
 )
 
@@ -57,9 +92,21 @@ type GPUManager interface {
 	InjectMounts(mounts []specs.Mount) []specs.Mount
 }
 
+// SharedGPUConfigurator is implemented by GPUManagers that enforce per-container
+// VRAM and compute limits when multiple containers share a physical GPU.
+type SharedGPUConfigurator interface {
+	ConfigureSharedGPUContainer(containerId string, spec *specs.Spec) error
+}
+
 type ContainerNvidiaManager struct {
 	gpuAllocationMap       *common.SafeMap[[]int]
+	gpuSharesMap           *common.SafeMap[map[int]uint32]
 	gpuCount               uint32
+	gpuShareMultiplier     types.GPUShareMultiplier
+	vgpuLibraryPath        string
+	vgpuVulkanLayerPath    string
+	vgpuStateDir           string
+	gpuTotalMemCache       map[int]int64
 	mu                     sync.Mutex
 	statFunc               func(path string, stat *syscall.Stat_t) (err error)
 	infoClient             GPUInfoClient
@@ -67,6 +114,10 @@ type ContainerNvidiaManager struct {
 }
 
 func NewContainerNvidiaManager(gpuCount uint32, runtimeName string) GPUManager {
+	return NewContainerNvidiaManagerWithSharing(gpuCount, runtimeName, 1)
+}
+
+func NewContainerNvidiaManagerWithSharing(gpuCount uint32, runtimeName string, shareMultiplier types.GPUShareMultiplier) GPUManager {
 	if gpuCount > 0 {
 		// gVisor skips linker-cache scans that defeat lazy image reads, and
 		// agent-hosted machines lack nvidia-persistenced. runc keeps the stock spec.
@@ -77,11 +128,28 @@ func NewContainerNvidiaManager(gpuCount uint32, runtimeName string) GPUManager {
 	}
 
 	visibleDevices := resolveVisibleDevices()
-	log.Info().Str("resolved_visible_devices", visibleDevices).Msg("resolved NVIDIA_VISIBLE_DEVICES for GPU filtering")
+	vgpuLibPath := strings.TrimSpace(os.Getenv(types.WorkerVGPULibraryPathEnv))
+	if vgpuLibPath == "" {
+		vgpuLibPath = defaultVGPULibraryPath
+	}
+	vgpuLayerPath := strings.TrimSpace(os.Getenv(types.WorkerVGPUVulkanLayerPathEnv))
+	if vgpuLayerPath == "" {
+		vgpuLayerPath = defaultVGPUVulkanLayerPath
+	}
+	log.Info().
+		Str("resolved_visible_devices", visibleDevices).
+		Uint32("gpu_share_multiplier", shareMultiplier.Effective()).
+		Msg("resolved NVIDIA_VISIBLE_DEVICES for GPU filtering")
 
 	return &ContainerNvidiaManager{
 		gpuAllocationMap:       common.NewSafeMap[[]int](),
+		gpuSharesMap:           common.NewSafeMap[map[int]uint32](),
 		gpuCount:               gpuCount,
+		gpuShareMultiplier:     shareMultiplier,
+		vgpuLibraryPath:        vgpuLibPath,
+		vgpuVulkanLayerPath:    vgpuLayerPath,
+		vgpuStateDir:           defaultVGPUStateDir,
+		gpuTotalMemCache:       make(map[int]int64),
 		mu:                     sync.Mutex{},
 		statFunc:               syscall.Stat,
 		infoClient:             &NvidiaInfoClient{visibleDevices: visibleDevices},
@@ -214,7 +282,17 @@ type AssignedGpuDevices struct {
 }
 
 func (c *ContainerNvidiaManager) UnassignGPUDevices(ctx context.Context, containerId string) {
+	c.mu.Lock()
 	c.gpuAllocationMap.Delete(containerId)
+	if c.gpuSharesMap != nil {
+		c.gpuSharesMap.Delete(containerId)
+	}
+	stateDir := c.vgpuStateDir
+	c.mu.Unlock()
+
+	if stateDir != "" && containerId != "" {
+		_ = os.RemoveAll(filepath.Join(stateDir, containerId))
+	}
 }
 
 func (c *ContainerNvidiaManager) AssignGPUDevices(ctx context.Context, request *types.ContainerRequest) ([]int, error) {
@@ -234,16 +312,60 @@ func (c *ContainerNvidiaManager) GetContainerGPUDevices(containerId string) []in
 	return gpuDevices
 }
 
+// GetContainerGPUShares returns the per-device GPU share counts held by a container.
+func (c *ContainerNvidiaManager) GetContainerGPUShares(containerId string) map[int]uint32 {
+	if c.gpuSharesMap != nil {
+		if shares, ok := c.gpuSharesMap.Get(containerId); ok {
+			out := make(map[int]uint32, len(shares))
+			for gpuId, count := range shares {
+				out[gpuId] = count
+			}
+			return out
+		}
+	}
+	devices := c.GetContainerGPUDevices(containerId)
+	if len(devices) == 0 {
+		return nil
+	}
+	out := make(map[int]uint32, len(devices))
+	for _, gpuId := range devices {
+		out[gpuId]++
+	}
+	return out
+}
+
 func (c *ContainerNvidiaManager) chooseDevices(containerId string, requestedGpuCount uint32) ([]int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	currentAllocations := make(map[int]bool)
-	c.gpuAllocationMap.Range(func(_ string, value []int) bool {
-		for _, gpuId := range value {
-			currentAllocations[gpuId] = true
+	if requestedGpuCount == 0 {
+		return []int{}, nil
+	}
+
+	sharesPerGPU := c.gpuShareMultiplier.Effective()
+	usedShares := make(map[int]uint32)
+	totalUsed := uint32(0)
+
+	seenContainers := make(map[string]bool)
+	if c.gpuSharesMap != nil {
+		c.gpuSharesMap.Range(func(cid string, shares map[int]uint32) bool {
+			seenContainers[cid] = true
+			for gpuId, count := range shares {
+				usedShares[gpuId] += count
+				totalUsed += count
+			}
+			return true
+		})
+	}
+	c.gpuAllocationMap.Range(func(cid string, value []int) bool {
+		if seenContainers[cid] {
+			return true
 		}
-		return true // Continue iteration
+		for _, gpuId := range value {
+			usedShares[gpuId]++
+			totalUsed++
+		}
+		return true
 	})
 
 	availableDevices, err := c.infoClient.AvailableGPUDevices()
@@ -251,38 +373,251 @@ func (c *ContainerNvidiaManager) chooseDevices(containerId string, requestedGpuC
 		return nil, err
 	}
 
-	allocableDevices := []int{}
-
-	// Find available GPUs and allocate to the current container
-	if len(currentAllocations) < len(availableDevices) {
-		for _, gpuId := range availableDevices {
-			if !currentAllocations[gpuId] {
-				allocableDevices = append(allocableDevices, gpuId)
-			}
+	totalAllocable := uint32(0)
+	for _, gpuId := range availableDevices {
+		if usedShares[gpuId] < sharesPerGPU {
+			totalAllocable += sharesPerGPU - usedShares[gpuId]
 		}
 	}
 
-	// Check if we managed to allocate the requested number of GPUs
-	if len(allocableDevices) < int(requestedGpuCount) {
-		return nil, fmt.Errorf("not enough GPUs available: requested=%d, allocable=%d, visible=%d, configured=%d, already_allocated=%d, NVIDIA_VISIBLE_DEVICES=%q",
-			requestedGpuCount, len(allocableDevices), len(availableDevices), c.gpuCount, len(currentAllocations), c.resolvedVisibleDevices)
+	// Check if we managed to allocate the requested number of GPU shares
+	if totalAllocable < requestedGpuCount {
+		return nil, fmt.Errorf("not enough GPUs available: requested=%d, allocable=%d, visible=%d, configured=%d, share_multiplier=%d, already_allocated=%d, NVIDIA_VISIBLE_DEVICES=%q",
+			requestedGpuCount, totalAllocable, len(availableDevices), c.gpuCount, sharesPerGPU, totalUsed, c.resolvedVisibleDevices)
 	}
 
-	// Allocate the requested number of GPUs
-	devicesToAllocate := allocableDevices[:requestedGpuCount]
+	// Greedily assign each requested GPU share to the least-loaded available GPU
+	// (preserving availableDevices order on ties). When sharesPerGPU == 1 this
+	// behaves identically to exclusive whole-GPU allocation.
+	assignedShares := make(map[int]uint32)
+	for i := uint32(0); i < requestedGpuCount; i++ {
+		bestGPU := -1
+		var bestUsed uint32
+		for _, gpuId := range availableDevices {
+			used := usedShares[gpuId]
+			if used >= sharesPerGPU {
+				continue
+			}
+			if bestGPU == -1 || used < bestUsed {
+				bestGPU = gpuId
+				bestUsed = used
+			}
+		}
+		if bestGPU == -1 {
+			return nil, fmt.Errorf("not enough GPUs available: requested=%d, allocable=%d, visible=%d, configured=%d, share_multiplier=%d, already_allocated=%d, NVIDIA_VISIBLE_DEVICES=%q",
+				requestedGpuCount, totalAllocable, len(availableDevices), c.gpuCount, sharesPerGPU, totalUsed, c.resolvedVisibleDevices)
+		}
+		usedShares[bestGPU]++
+		assignedShares[bestGPU]++
+	}
 
-	// Save the allocation in the SafeMap
+	// Build deduplicated physical device list in deterministic availableDevices order.
+	devicesToAllocate := make([]int, 0, len(assignedShares))
+	for _, gpuId := range availableDevices {
+		if assignedShares[gpuId] > 0 {
+			devicesToAllocate = append(devicesToAllocate, gpuId)
+		}
+	}
+
 	c.gpuAllocationMap.Set(containerId, devicesToAllocate)
+	if c.gpuSharesMap == nil {
+		c.gpuSharesMap = common.NewSafeMap[map[int]uint32]()
+	}
+	c.gpuSharesMap.Set(containerId, assignedShares)
 
 	return devicesToAllocate, nil
 }
 
+func (c *ContainerNvidiaManager) deviceTotalMemoryBytes(deviceIndex int) int64 {
+	c.mu.Lock()
+	if c.gpuTotalMemCache != nil {
+		if cached, ok := c.gpuTotalMemCache[deviceIndex]; ok {
+			c.mu.Unlock()
+			return cached
+		}
+	}
+	c.mu.Unlock()
+
+	if c.infoClient == nil {
+		return 0
+	}
+	stats, err := c.infoClient.GetGPUMemoryUsage(deviceIndex)
+	if err != nil || stats.TotalCapacity <= 0 {
+		return 0
+	}
+
+	c.mu.Lock()
+	if c.gpuTotalMemCache == nil {
+		c.gpuTotalMemCache = make(map[int]int64)
+	}
+	c.gpuTotalMemCache[deviceIndex] = stats.TotalCapacity
+	c.mu.Unlock()
+	return stats.TotalCapacity
+}
+
+// ConfigureSharedGPUContainer injects libbeta9_vgpu.so (LD_PRELOAD), its shared
+// state mount, and per-container VRAM / compute quota env vars into the OCI spec
+// when GPU sharing (gpuShareMultiplier > 1) is enabled.
+func (c *ContainerNvidiaManager) ConfigureSharedGPUContainer(containerId string, spec *specs.Spec) error {
+	if c == nil || !c.gpuShareMultiplier.Enabled() || spec == nil || spec.Process == nil {
+		return nil
+	}
+	shares := c.GetContainerGPUShares(containerId)
+	if len(shares) == 0 {
+		return nil
+	}
+
+	shareDen := c.gpuShareMultiplier.Effective()
+	var shareNum uint32
+	primaryDevice := -1
+	for gpuId, count := range shares {
+		if primaryDevice == -1 || gpuId < primaryDevice {
+			primaryDevice = gpuId
+		}
+		if count > shareNum {
+			shareNum = count
+		}
+	}
+	if shareNum == 0 {
+		shareNum = 1
+	}
+	if shareNum > shareDen {
+		shareNum = shareDen
+	}
+
+	smLimitPct := (100 * shareNum) / shareDen
+	if smLimitPct < 1 {
+		smLimitPct = 1
+	}
+	if smLimitPct > 100 {
+		smLimitPct = 100
+	}
+
+	// Query total VRAM from the host GPU (works on whole GPUs and AWS g6f
+	// fractional vGPUs). If unavailable (e.g. MIG parent reports [N/A]), leave
+	// memLimitBytes = 0 so libbeta9_vgpu.so computes it dynamically from
+	// cuDeviceTotalMem_v2 * shareNum / shareDen inside the container.
+	var memLimitBytes int64
+	if totalBytes := c.deviceTotalMemoryBytes(primaryDevice); totalBytes > 0 {
+		memLimitBytes = (totalBytes / int64(shareDen)) * int64(shareNum)
+	}
+
+	libPath := c.vgpuLibraryPath
+	if libPath == "" {
+		libPath = defaultVGPULibraryPath
+	}
+	if _, err := os.Stat(libPath); err != nil {
+		log.Warn().
+			Str("container_id", containerId).
+			Str("vgpu_library_path", libPath).
+			Err(err).
+			Msg("vGPU isolation library not found; running shared GPU container without hard VRAM/SM limits")
+		return nil
+	}
+
+	spec.Mounts = appendMountIfAbsent(spec.Mounts, specs.Mount{
+		Type:        "none",
+		Source:      libPath,
+		Destination: containerVGPULibraryPath,
+		Options:     []string{"ro", "rbind", "rprivate", "nosuid", "nodev"},
+	})
+
+	envUpdates := []string{
+		types.Beta9VGPUEnabledEnv + "=1",
+		types.Beta9VGPUMemoryLimitBytesEnv + "=" + strconv.FormatInt(memLimitBytes, 10),
+		types.Beta9VGPUShareNumeratorEnv + "=" + strconv.FormatUint(uint64(shareNum), 10),
+		types.Beta9VGPUShareDenominatorEnv + "=" + strconv.FormatUint(uint64(shareDen), 10),
+		types.Beta9VGPUSMLimitPercentEnv + "=" + strconv.FormatUint(uint64(smLimitPct), 10),
+	}
+
+	stateDir := c.vgpuStateDir
+	var containerStateDir string
+	if stateDir != "" && containerId != "" {
+		containerStateDir = filepath.Join(stateDir, containerId)
+		if err := os.MkdirAll(containerStateDir, 0777); err == nil {
+			_ = os.Chmod(containerStateDir, 0777)
+			spec.Mounts = appendMountIfAbsent(spec.Mounts, specs.Mount{
+				Type:        "none",
+				Source:      containerStateDir,
+				Destination: containerVGPUStateMountPath,
+				Options:     []string{"rw", "rbind", "rprivate", "nosuid", "nodev"},
+			})
+			envUpdates = append(envUpdates, types.Beta9VGPUStatePathEnv+"="+containerVGPUStateFilePath)
+		}
+	}
+
+	// Mount the Vulkan implicit layer manifest so Vulkan applications (Unity,
+	// Unreal, Blender, Chromium Dawn/WebGPU, DXVK/vkd3d, vulkaninfo) load
+	// VK_LAYER_BETA9_vgpu automatically when BETA9_VGPU_ENABLED=1.
+	layerPath := c.vgpuVulkanLayerPath
+	if layerPath == "" {
+		layerPath = defaultVGPUVulkanLayerPath
+	}
+	if _, err := os.Stat(layerPath); err != nil && containerStateDir != "" {
+		generatedLayer := filepath.Join(containerStateDir, "beta9_vgpu_layer.json")
+		if writeErr := os.WriteFile(generatedLayer, []byte(beta9VulkanImplicitLayerJSON), 0644); writeErr == nil {
+			layerPath = generatedLayer
+		}
+	}
+	if _, err := os.Stat(layerPath); err == nil {
+		spec.Mounts = appendMountIfAbsent(spec.Mounts, specs.Mount{
+			Type:        "none",
+			Source:      layerPath,
+			Destination: containerVGPUVulkanLayerPath,
+			Options:     []string{"ro", "rbind", "rprivate", "nosuid", "nodev"},
+		})
+	}
+
+	spec.Process.Env = withLDPreload(spec.Process.Env, containerVGPULibraryPath)
+	spec.Process.Env = upsertEnvVars(spec.Process.Env, envUpdates)
+
+	log.Info().
+		Str("container_id", containerId).
+		Int("gpu_index", primaryDevice).
+		Uint32("share_num", shareNum).
+		Uint32("share_den", shareDen).
+		Int64("vram_limit_bytes", memLimitBytes).
+		Uint32("sm_limit_percent", smLimitPct).
+		Msg("configured shared vGPU isolation for container")
+	return nil
+}
+
+func appendMountIfAbsent(mounts []specs.Mount, mount specs.Mount) []specs.Mount {
+	for _, existing := range mounts {
+		if existing.Destination == mount.Destination {
+			return mounts
+		}
+	}
+	return append(mounts, mount)
+}
+
 // CDIDevices returns index-based CDI device names. The generated CDI spec
-// (nvidia-ctk cdi generate) names devices by index, so UUID selectors would be
-// unresolvable; UUIDs are only used for env var pinning.
+// (nvidia-ctk cdi generate) names devices by index (or "<gpu>:<mig>" for MIG
+// slices), so UUID selectors would be unresolvable; UUIDs are only used for
+// env var pinning.
 func (c *ContainerNvidiaManager) CDIDevices(assignedDevices []int) []string {
+	var migByParent map[int][]migDeviceInfo
+	if visibleDevicesHasMIG(c.resolvedVisibleDevices) {
+		if migOut, err := queryMIGDevices(); err == nil {
+			migInfos := parseNvidiaSMIMIGDevices(migOut)
+			migByParent = make(map[int][]migDeviceInfo)
+			for _, token := range strings.Split(c.resolvedVisibleDevices, ",") {
+				token = strings.TrimSpace(token)
+				if info, ok := migInfos[token]; ok {
+					migByParent[info.ParentIndex] = append(migByParent[info.ParentIndex], info)
+				}
+			}
+		}
+	}
+
 	devices := make([]string, 0, len(assignedDevices))
 	for _, device := range assignedDevices {
+		if migs := migByParent[device]; len(migs) > 0 {
+			for _, mig := range migs {
+				devices = append(devices, fmt.Sprintf("%s=%d:%d", nvidiaDeviceKindPrefix, mig.ParentIndex, mig.DeviceIndex))
+			}
+			continue
+		}
 		devices = append(devices, fmt.Sprintf("%s=%d", nvidiaDeviceKindPrefix, device))
 	}
 	return devices
@@ -301,6 +636,22 @@ func (c *ContainerNvidiaManager) InjectAssignedEnvVars(env []string, assignedDev
 }
 
 func (c *ContainerNvidiaManager) assignedVisibleDevices(assignedDevices []int) string {
+	// If the worker itself is pinned to MIG slice UUID(s) (e.g. AWS p4d/p5 MIG),
+	// preserve those MIG UUIDs when assigning their parent GPU(s).
+	var migByParent map[int][]string
+	if visibleDevicesHasMIG(c.resolvedVisibleDevices) {
+		if migOut, err := queryMIGDevices(); err == nil {
+			migParents := parseNvidiaSMIMIGParentMap(migOut)
+			migByParent = make(map[int][]string)
+			for _, token := range strings.Split(c.resolvedVisibleDevices, ",") {
+				token = strings.TrimSpace(token)
+				if parentIdx, ok := migParents[token]; ok {
+					migByParent[parentIdx] = append(migByParent[parentIdx], token)
+				}
+			}
+		}
+	}
+
 	// Query nvidia-smi once and reuse the snapshot for every assigned device.
 	uuids, err := c.infoClient.DeviceUUIDs()
 	if err != nil {
@@ -309,6 +660,10 @@ func (c *ContainerNvidiaManager) assignedVisibleDevices(assignedDevices []int) s
 
 	devices := make([]string, 0, len(assignedDevices))
 	for _, device := range assignedDevices {
+		if migs := migByParent[device]; len(migs) > 0 {
+			devices = append(devices, migs...)
+			continue
+		}
 		devices = append(devices, c.deviceSelector(device, uuids))
 	}
 	return strings.Join(devices, ",")

@@ -101,7 +101,7 @@ func kubeletAssignedDevices() string {
 
 	var allUUIDs []string
 	for _, entry := range checkpoint.Data.PodDeviceEntries {
-		if entry.PodUID != podUID || entry.ResourceName != "nvidia.com/gpu" {
+		if entry.PodUID != podUID || !isNvidiaKubeletResource(entry.ResourceName) {
 			continue
 		}
 		for _, uuids := range entry.DeviceIDs {
@@ -109,6 +109,10 @@ func kubeletAssignedDevices() string {
 		}
 	}
 	return strings.Join(allUUIDs, ",")
+}
+
+func isNvidiaKubeletResource(resourceName string) bool {
+	return resourceName == "nvidia.com/gpu" || strings.HasPrefix(resourceName, "nvidia.com/mig-")
 }
 
 // agentManagedWorker reports whether a private-pool agent started this worker
@@ -129,6 +133,13 @@ func hexToPaddedString(hexStr string) (string, error) {
 
 var queryDevices = func() ([]byte, error) {
 	cmd := exec.Command("nvidia-smi", "--query-gpu=pci.domain,pci.bus_id,index,uuid", "--format=csv,noheader,nounits")
+	return cmd.Output()
+}
+
+// queryMIGDevices lists parent GPUs and MIG device UUIDs via `nvidia-smi -L`.
+// Only invoked when the worker's visible device assignment contains MIG UUIDs.
+var queryMIGDevices = func() ([]byte, error) {
+	cmd := exec.Command("nvidia-smi", "-L")
 	return cmd.Output()
 }
 
@@ -165,12 +176,95 @@ var checkGPUExists = func(busId string) (bool, error) {
 	return false, err
 }
 
+// migDeviceInfo describes a MIG slice parsed from `nvidia-smi -L`.
+type migDeviceInfo struct {
+	ParentIndex int
+	DeviceIndex int
+	UUID        string
+}
+
+// parseNvidiaSMIMIGDevices parses `nvidia-smi -L` output into MIG device records
+// keyed by MIG UUID (e.g. "MIG-...").
+func parseNvidiaSMIMIGDevices(output []byte) map[string]migDeviceInfo {
+	migs := make(map[string]migDeviceInfo)
+	currentGPU := -1
+	for _, rawLine := range strings.Split(string(output), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "GPU ") {
+			rest := strings.TrimPrefix(line, "GPU ")
+			idxStr, _, ok := strings.Cut(rest, ":")
+			if ok {
+				if idx, err := strconv.Atoi(strings.TrimSpace(idxStr)); err == nil {
+					currentGPU = idx
+				}
+			}
+			continue
+		}
+		if currentGPU >= 0 && strings.HasPrefix(line, "MIG ") {
+			const marker = "(UUID: "
+			start := strings.Index(line, marker)
+			if start < 0 {
+				continue
+			}
+			rest := line[start+len(marker):]
+			end := strings.Index(rest, ")")
+			if end <= 0 {
+				continue
+			}
+			migUUID := strings.TrimSpace(rest[:end])
+			if !strings.HasPrefix(migUUID, "MIG-") {
+				continue
+			}
+			migDevIdx := 0
+			if devPos := strings.Index(line, "Device"); devPos >= 0 {
+				afterDev := strings.TrimSpace(line[devPos+len("Device"):])
+				if numStr, _, ok := strings.Cut(afterDev, ":"); ok {
+					if parsed, err := strconv.Atoi(strings.TrimSpace(numStr)); err == nil {
+						migDevIdx = parsed
+					}
+				}
+			}
+			migs[migUUID] = migDeviceInfo{
+				ParentIndex: currentGPU,
+				DeviceIndex: migDevIdx,
+				UUID:        migUUID,
+			}
+		}
+	}
+	return migs
+}
+
+// parseNvidiaSMIMIGParentMap parses `nvidia-smi -L` output and returns a map of
+// MIG UUID (e.g. "MIG-...") -> parent GPU index.
+func parseNvidiaSMIMIGParentMap(output []byte) map[string]int {
+	migs := parseNvidiaSMIMIGDevices(output)
+	parents := make(map[string]int, len(migs))
+	for uuid, info := range migs {
+		parents[uuid] = info.ParentIndex
+	}
+	return parents
+}
+
+func visibleDevicesHasMIG(visibleDevices string) bool {
+	for _, token := range strings.Split(visibleDevices, ",") {
+		if strings.HasPrefix(strings.TrimSpace(token), "MIG-") {
+			return true
+		}
+	}
+	return false
+}
+
 // deviceVisible reports whether a GPU matches the assignment spec: "all", or a
-// comma-separated list of UUIDs and/or indices.
+// comma-separated list of UUIDs, MIG UUIDs (resolved via migParents), and/or indices.
 func deviceVisible(visibleDevices, uuid, index string) bool {
+	return deviceVisibleWithMIG(visibleDevices, uuid, index, nil)
+}
+
+func deviceVisibleWithMIG(visibleDevices, uuid, index string, migParents map[string]int) bool {
 	if visibleDevices == "all" {
 		return true
 	}
+	gpuIdx, idxErr := strconv.Atoi(index)
 	for _, token := range strings.Split(visibleDevices, ",") {
 		token = strings.TrimSpace(token)
 		if token == "" {
@@ -178,6 +272,11 @@ func deviceVisible(visibleDevices, uuid, index string) bool {
 		}
 		if token == uuid || token == index {
 			return true
+		}
+		if idxErr == nil && migParents != nil {
+			if parentIdx, ok := migParents[token]; ok && parentIdx == gpuIdx {
+				return true
+			}
 		}
 	}
 	return false
@@ -190,10 +289,17 @@ func (c *NvidiaInfoClient) AvailableGPUDevices() ([]int, error) {
 		return nil, err
 	}
 
+	var migParents map[string]int
+	if visibleDevicesHasMIG(visibleDevices) {
+		if migOut, migErr := queryMIGDevices(); migErr == nil {
+			migParents = parseNvidiaSMIMIGParentMap(migOut)
+		}
+	}
+
 	var visible []nvidiaSMIDevice
 	var uuids []string
 	for _, device := range devices {
-		if deviceVisible(visibleDevices, device.UUID, strconv.Itoa(device.Index)) {
+		if deviceVisibleWithMIG(visibleDevices, device.UUID, strconv.Itoa(device.Index), migParents) {
 			visible = append(visible, device)
 			uuids = append(uuids, device.UUID)
 		}
@@ -225,7 +331,7 @@ func (c *NvidiaInfoClient) AvailableGPUDevices() ([]int, error) {
 			return nil, fmt.Errorf("missing GPU recovery state for %s", device.UUID)
 		}
 		switch action {
-		case "", "None", "N/A", "[N/A]":
+		case "", "None", "N/A", "[N/A]", "Not Supported", "[Not Supported]":
 		case "Reset", "Reboot", "Drain P2P", "Drain and Reset":
 			return nil, fmt.Errorf("%w: %s requires %s", errGPUUnhealthy, device.UUID, action)
 		default:

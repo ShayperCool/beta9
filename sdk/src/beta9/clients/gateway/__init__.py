@@ -1794,6 +1794,7 @@ class AgentPoolRuntimeConfig(betterproto.Message):
     cache: "AgentPoolCacheConfig" = betterproto.message_field(8)
     config_group: str = betterproto.string_field(9)
     gpu_virtualized: bool = betterproto.bool_field(10)
+    gpu_share_multiplier: int = betterproto.uint32_field(11)
 
 
 @dataclass(eq=False, repr=False)

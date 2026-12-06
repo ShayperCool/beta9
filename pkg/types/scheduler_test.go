@@ -227,6 +227,32 @@ func TestCPUShareMultiplier(t *testing.T) {
 	require.EqualValues(t, 22050, CPUShareMultiplier(1.4).Schedulable(15750))
 }
 
+func TestGPUShareMultiplier(t *testing.T) {
+	for _, valid := range []GPUShareMultiplier{0, 1, 2, 4, 8, 16} {
+		require.NoError(t, valid.Validate(), "%v", valid)
+	}
+	for _, invalid := range []GPUShareMultiplier{17, 32, 100} {
+		require.Error(t, invalid.Validate(), "%v", invalid)
+	}
+	require.False(t, GPUShareMultiplier(0).Enabled())
+	require.False(t, GPUShareMultiplier(1).Enabled())
+	require.True(t, GPUShareMultiplier(4).Enabled())
+	require.EqualValues(t, 1, GPUShareMultiplier(0).Effective())
+	require.EqualValues(t, 4, GPUShareMultiplier(4).Schedulable(1))
+	require.EqualValues(t, 8, GPUShareMultiplier(4).Schedulable(2))
+	require.EqualValues(t, 0, GPUShareMultiplier(4).Physical(0))
+	require.EqualValues(t, 1, GPUShareMultiplier(4).Physical(1))
+	require.EqualValues(t, 1, GPUShareMultiplier(4).Physical(4))
+	require.EqualValues(t, 2, GPUShareMultiplier(4).Physical(5))
+
+	// Pool validation rejects incompatible GPU sharing combinations.
+	require.NoError(t, (WorkerPoolConfig{GPUType: "L4", ContainerRuntime: "runc", GPUShareMultiplier: 4}).Validate())
+	require.NoError(t, (WorkerPoolConfig{GPUType: "L4", ContainerRuntime: "gvisor", GPUShareMultiplier: 4}).Validate())
+	require.Error(t, (WorkerPoolConfig{GPUType: "L4", GPUShareMultiplier: 17}).Validate())
+	require.Error(t, (WorkerPoolConfig{GPUType: "L4", GPUShareMultiplier: 4, GPUVirtualized: true}).Validate())
+	require.Error(t, (WorkerPoolConfig{GPUType: "L4", ContainerRuntime: "microvm", GPUShareMultiplier: 4}).Validate())
+}
+
 func TestContainerStateSaysWhatItWaitsFor(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	stored := func(state ContainerState) ContainerState {

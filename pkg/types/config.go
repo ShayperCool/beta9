@@ -719,6 +719,7 @@ type WorkerPoolConfig struct {
 	ContainerRuntimeConfig    RuntimeConfig                     `key:"containerRuntimeConfig" json:"container_runtime_config"` // Pool-specific container runtime configuration
 	CPUAffinityEnforced       bool                              `key:"cpuAffinityEnforced" json:"cpu_affinity_enforced"`
 	CPUShareMultiplier        CPUShareMultiplier                `key:"cpuShareMultiplier" json:"cpu_share_multiplier,omitempty"`
+	GPUShareMultiplier        GPUShareMultiplier                `key:"gpuShareMultiplier" json:"gpu_share_multiplier,omitempty"`
 	GPUVirtualized            bool                              `key:"gpuVirtualized" json:"gpu_virtualized"`
 	ContainerStartConcurrency int                               `key:"containerStartConcurrency" json:"container_start_concurrency"`
 	NetworkPreallocation      *bool                             `key:"networkPreallocation" json:"network_preallocation"`
@@ -903,6 +904,17 @@ func (c WorkerPoolConfig) Serves(gpu string) bool {
 func (c WorkerPoolConfig) Validate() error {
 	if err := c.CPUShareMultiplier.Validate(); err != nil {
 		return err
+	}
+	if err := c.GPUShareMultiplier.Validate(); err != nil {
+		return err
+	}
+	if c.GPUShareMultiplier.Enabled() {
+		if c.GPUVirtualized {
+			return fmt.Errorf("gpuShareMultiplier cannot be combined with gpuVirtualized")
+		}
+		if c.ContainerRuntime == ContainerRuntimeMicroVM.String() {
+			return fmt.Errorf("gpuShareMultiplier is not supported with the microvm runtime")
+		}
 	}
 	if err := c.validateAlsoServes(); err != nil {
 		return err

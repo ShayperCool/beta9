@@ -111,6 +111,9 @@ func dockerRunArgs(name, image, imageID, configPath string, bootstrap bootstrapC
 		types.WorkerRouteTargetEnv:    localTargetHost,
 		types.AgentGatewayURLEnv:      strings.TrimRight(bootstrap.GatewayHTTPURL, "/"),
 	}
+	if multiplier := slot.GetPoolConfig().GetGpuShareMultiplier(); multiplier > 1 {
+		env[types.WorkerGPUShareMultiplierEnv] = strconv.FormatUint(uint64(multiplier), 10)
+	}
 	if slot.ContainerStartConcurrency > 0 {
 		env[types.WorkerStartConcurrencyEnv] = strconv.FormatUint(uint64(slot.ContainerStartConcurrency), 10)
 	}

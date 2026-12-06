@@ -483,10 +483,12 @@ func (s *Scheduler) newProvisioningReservation(request *types.ContainerRequest, 
 	// own. A Kubernetes placeholder matches the worker it stands for, whose
 	// CPU the pool may overcommit.
 	cpu := size.cpu
+	gpuCount := size.gpuCount
 	if !pool.Config.AgentHosted() {
 		cpu = pool.Config.CPUShareMultiplier.Schedulable(size.cpu)
+		gpuCount = pool.Config.GPUShareMultiplier.Schedulable(size.gpuCount)
 	}
-	worker := pendingWorker(fmt.Sprintf("provisioning-%s-%d", pool.Name, sequence), cpu, size.memory, gpu, size.gpuCount)
+	worker := pendingWorker(fmt.Sprintf("provisioning-%s-%d", pool.Name, sequence), cpu, size.memory, gpu, gpuCount)
 	worker.PoolName = pool.Name
 	worker.RequiresPoolSelector = pool.Controller.RequiresPoolSelector()
 	worker.Runtime = pool.Controller.ContainerRuntime()

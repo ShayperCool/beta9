@@ -713,12 +713,17 @@ func NewWorker() (_ *Worker, err error) {
 	}
 	imageClient.buildNetwork = baseContainerNetworkManager.buildNetwork
 	containerNetworkManager := newContainerNetwork(baseContainerNetworkManager, podAddr, persistent, machineID, routeTransport, routeLocalTargetHost)
+	gpuShareMultiplier, err := resolveWorkerGPUShareMultiplier(poolConfig)
+	if err != nil {
+		return nil, err
+	}
+
 	var containerGPUManager GPUManager
 	if gpuCount > 0 && !gpuVirtualized && !defaultRuntime.Capabilities().GPU {
 		return nil, fmt.Errorf("runtime %s has no GPU inventory", defaultRuntime.Name())
 	}
 	if defaultRuntime.Capabilities().CDI {
-		containerGPUManager = NewContainerNvidiaManager(uint32(gpuCount), defaultRuntime.Name())
+		containerGPUManager = NewContainerNvidiaManagerWithSharing(uint32(gpuCount), defaultRuntime.Name(), gpuShareMultiplier)
 	}
 
 	worker := &Worker{
@@ -972,6 +977,21 @@ func defaultContainerStartLimitForRuntime(runtimeType string, runcLimit, gvisorL
 func containerStartLimitForPoolRuntime(poolConfig types.WorkerPoolConfig, globalRuntime, runtimeType string, workerCPU int64) int {
 	limit := types.WorkerStartConcurrencyForPool(poolConfig, globalRuntime, runtimeType, workerCPU)
 	return containerStartLimitWithEnvOverride(limit)
+}
+
+func resolveWorkerGPUShareMultiplier(poolConfig types.WorkerPoolConfig) (types.GPUShareMultiplier, error) {
+	multiplier := poolConfig.GPUShareMultiplier
+	if raw := strings.TrimSpace(os.Getenv(types.WorkerGPUShareMultiplierEnv)); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return 0, fmt.Errorf("invalid %s=%q: %w", types.WorkerGPUShareMultiplierEnv, raw, err)
+		}
+		multiplier = types.GPUShareMultiplier(parsed)
+	}
+	if err := multiplier.Validate(); err != nil {
+		return 0, err
+	}
+	return multiplier, nil
 }
 
 func containerStartLimitWithEnvOverride(limit int) int {

@@ -1,0 +1,23 @@
+{
+    "file_format_version": "1.0.1",
+    "layers": [
+        {
+            "name": "VK_LAYER_BETA9_vgpu",
+            "type": "GLOBAL",
+            "library_path": "/usr/local/lib/libbeta9_vgpu.so",
+            "api_version": "1.4.0",
+            "implementation_version": "1",
+            "description": "Beta9 virtual GPU VRAM and graphics/compute isolation layer",
+            "functions": {
+                "vkGetInstanceProcAddr": "beta9_vkGetInstanceProcAddr",
+                "vkGetDeviceProcAddr": "beta9_vkGetDeviceProcAddr"
+            },
+            "enable_environment": {
+                "BETA9_VGPU_ENABLED": "1"
+            },
+            "disable_environment": {
+                "DISABLE_LAYER_BETA9_VGPU_1": "1"
+            }
+        }
+    ]
+}

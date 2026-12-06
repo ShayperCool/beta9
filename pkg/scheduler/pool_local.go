@@ -310,7 +310,7 @@ func (wpc *LocalKubernetesWorkerPoolController) createWorkerJob(workerId string,
 		},
 	}
 
-	worker := pendingWorker(workerId, wpc.workerPoolConfig.CPUShareMultiplier.Schedulable(workerCpu), workerMemory, workerGpuType, workerGpuCount)
+	worker := pendingWorker(workerId, wpc.workerPoolConfig.CPUShareMultiplier.Schedulable(workerCpu), workerMemory, workerGpuType, wpc.workerPoolConfig.GPUShareMultiplier.Schedulable(workerGpuCount))
 	worker.Priority = wpc.workerPoolConfig.Priority
 	worker.Runtime = wpc.workerPoolConfig.ContainerRuntime
 	worker.BuildVersion = wpc.config.Worker.ImageTag
@@ -570,6 +570,10 @@ func (wpc *LocalKubernetesWorkerPoolController) getWorkerEnvironment(workerId st
 		{
 			Name:  "GPU_COUNT",
 			Value: strconv.FormatInt(int64(gpuCount), 10),
+		},
+		{
+			Name:  types.WorkerGPUShareMultiplierEnv,
+			Value: strconv.FormatUint(uint64(wpc.workerPoolConfig.GPUShareMultiplier.Effective()), 10),
 		},
 		{
 			Name: "POD_UID",
