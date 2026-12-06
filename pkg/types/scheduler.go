@@ -270,8 +270,9 @@ const maxGPUShareMultiplier GPUShareMultiplier = 16
 
 // GPUShareMultiplier is the number of schedulable GPU shares a pool exposes
 // per physical GPU, where zero means 1 (exclusive GPU assignment). Values > 1
-// enable multi-container GPU sharing on each worker with per-share VRAM and
-// compute isolation enforced by libbeta9_vgpu.so.
+// enable multi-container GPU sharing on each worker with per-share VRAM
+// isolation enforced by libbeta9_vgpu.so (and optional userspace compute
+// throttling when gpuShareComputeLimit is enabled).
 type GPUShareMultiplier uint32
 
 func (m GPUShareMultiplier) Validate() error {

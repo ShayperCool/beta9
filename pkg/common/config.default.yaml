@@ -191,7 +191,8 @@ worker:
       containerRuntime: gvisor  # Pool-specific container runtime: "runc", "gvisor", or "microvm" (Cloud Hypervisor; use_vm sandboxes only, needs /dev/kvm)
       containerStartConcurrency: 32
       # cpuShareMultiplier: 1.5  # Optional: vCPUs scheduled per physical CPU, from 1 to 16 (CPU limits, memory and billing stay physical). Above 1, a hosted CPU pool sells the shared CPU tier; untiered and performance work placed there when other pools are full reserves a physical CPU per vCPU
-      # gpuShareMultiplier: 4  # Optional: containers scheduled per physical GPU, from 1 to 16. Above 1, each GPU is shared with per-container VRAM and SM isolation via libbeta9_vgpu.so (works on whole GPUs and AWS fractional/MIG GPUs)
+      # gpuShareMultiplier: 4  # Optional: containers scheduled per physical GPU, from 1 to 16. Above 1, each GPU is shared with per-container VRAM isolation via libbeta9_vgpu.so and native NVIDIA hardware time-slicing (works on whole GPUs and AWS fractional/MIG GPUs)
+      # gpuShareComputeLimit: false  # Optional: when true with gpuShareMultiplier > 1, also cap each container's GPU compute/render time proportionally (1/N duty-cycle throttling); default false avoids userspace frame-pacing stalls for interactive graphics/games
       containerRuntimeConfig:
         gvisorPlatform: systrap
         gvisorRoot: /run/gvisor

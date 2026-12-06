@@ -1795,6 +1795,7 @@ class AgentPoolRuntimeConfig(betterproto.Message):
     config_group: str = betterproto.string_field(9)
     gpu_virtualized: bool = betterproto.bool_field(10)
     gpu_share_multiplier: int = betterproto.uint32_field(11)
+    gpu_share_compute_limit: bool = betterproto.bool_field(12)
 
 
 @dataclass(eq=False, repr=False)

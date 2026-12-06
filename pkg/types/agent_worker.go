@@ -133,8 +133,9 @@ const (
 	WorkerMemoryEnv         = "MEMORY_LIMIT"
 	WorkerGPUEnv                = "GPU_TYPE"
 	WorkerGPUCountEnv           = "GPU_COUNT"
-	WorkerGPUShareMultiplierEnv = "WORKER_GPU_SHARE_MULTIPLIER"
-	WorkerGPUVirtualizedEnv     = "WORKER_GPU_VIRTUALIZED"
+	WorkerGPUShareMultiplierEnv   = "WORKER_GPU_SHARE_MULTIPLIER"
+	WorkerGPUShareComputeLimitEnv = "WORKER_GPU_SHARE_COMPUTE_LIMIT"
+	WorkerGPUVirtualizedEnv       = "WORKER_GPU_VIRTUALIZED"
 	// The agent's GPU assignment ("all" or a device list); unlike
 	// NVIDIA_VISIBLE_DEVICES it survives container toolkit rewrites.
 	WorkerGPUDevicesEnv             = "WORKER_GPU_DEVICES"

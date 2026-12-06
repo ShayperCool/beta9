@@ -1201,6 +1201,7 @@ func agentPoolRuntimeConfigToProto(config *types.WorkerPoolConfig) *pb.AgentPool
 		ConfigGroup:          config.ConfigGroup,
 		GpuVirtualized:       config.GPUVirtualized,
 		GpuShareMultiplier:   uint32(config.GPUShareMultiplier),
+		GpuShareComputeLimit: config.GPUShareComputeLimit,
 		Cache: &pb.AgentPoolCacheConfig{
 			Enabled: cacheEnabled,
 			Disk: &pb.AgentPoolCacheDiskConfig{

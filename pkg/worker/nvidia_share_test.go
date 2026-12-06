@@ -122,7 +122,7 @@ func TestConfigureSharedGPUContainerInjectsShimAndQuotas(t *testing.T) {
 	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_MEMORY_LIMIT_BYTES=1610612736") // 1536 MiB
 	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_SHARE_NUMERATOR=1")
 	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_SHARE_DENOMINATOR=2")
-	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_SM_LIMIT_PERCENT=50")
+	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_SM_LIMIT_PERCENT=100")
 	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_STATE_PATH=/run/beta9-vgpu/state.bin")
 
 	hasLibMount := slices.ContainsFunc(spec.Mounts, func(m specs.Mount) bool {
@@ -163,7 +163,52 @@ func TestConfigureSharedGPUContainerFallsBackToRatioWhenTotalMemUnknown(t *testi
 	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_MEMORY_LIMIT_BYTES=0")
 	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_SHARE_NUMERATOR=2")
 	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_SHARE_DENOMINATOR=4")
-	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_SM_LIMIT_PERCENT=50")
+	assert.Contains(t, spec.Process.Env, "BETA9_VGPU_SM_LIMIT_PERCENT=100")
+}
+
+func TestConfigureSharedGPUContainerAppliesComputeLimitWhenOptedIn(t *testing.T) {
+	const totalMemBytes int64 = 8192 * 1024 * 1024
+	mgr, _ := newSharedNvidiaManagerForTest(t, 1, 4, map[int]int64{0: totalMemBytes})
+	mgr.gpuShareComputeLimit = true
+
+	_, err := mgr.AssignGPUDevices(context.Background(), &types.ContainerRequest{ContainerId: "ctr-1q", GpuCount: 1})
+	require.NoError(t, err)
+	_, err = mgr.AssignGPUDevices(context.Background(), &types.ContainerRequest{ContainerId: "ctr-2q", GpuCount: 2})
+	require.NoError(t, err)
+
+	spec1 := &specs.Spec{Process: &specs.Process{Env: []string{}}}
+	require.NoError(t, mgr.ConfigureSharedGPUContainer("ctr-1q", spec1))
+	assert.Contains(t, spec1.Process.Env, "BETA9_VGPU_MEMORY_LIMIT_BYTES=2147483648")
+	assert.Contains(t, spec1.Process.Env, "BETA9_VGPU_SM_LIMIT_PERCENT=25")
+
+	spec2 := &specs.Spec{Process: &specs.Process{Env: []string{}}}
+	require.NoError(t, mgr.ConfigureSharedGPUContainer("ctr-2q", spec2))
+	assert.Contains(t, spec2.Process.Env, "BETA9_VGPU_MEMORY_LIMIT_BYTES=4294967296")
+	assert.Contains(t, spec2.Process.Env, "BETA9_VGPU_SM_LIMIT_PERCENT=50")
+}
+
+func TestResolveWorkerGPUShareComputeLimit(t *testing.T) {
+	got, err := resolveWorkerGPUShareComputeLimit(types.WorkerPoolConfig{})
+	require.NoError(t, err)
+	assert.False(t, got)
+
+	got, err = resolveWorkerGPUShareComputeLimit(types.WorkerPoolConfig{GPUShareComputeLimit: true})
+	require.NoError(t, err)
+	assert.True(t, got)
+
+	t.Setenv(types.WorkerGPUShareComputeLimitEnv, "true")
+	got, err = resolveWorkerGPUShareComputeLimit(types.WorkerPoolConfig{GPUShareComputeLimit: false})
+	require.NoError(t, err)
+	assert.True(t, got)
+
+	t.Setenv(types.WorkerGPUShareComputeLimitEnv, "false")
+	got, err = resolveWorkerGPUShareComputeLimit(types.WorkerPoolConfig{GPUShareComputeLimit: true})
+	require.NoError(t, err)
+	assert.False(t, got)
+
+	t.Setenv(types.WorkerGPUShareComputeLimitEnv, "not-a-bool")
+	_, err = resolveWorkerGPUShareComputeLimit(types.WorkerPoolConfig{})
+	require.Error(t, err)
 }
 
 func TestAWSFractionalVGPURecoveryNotSupportedAndMIGResolution(t *testing.T) {

@@ -126,6 +126,7 @@ type agentConfigPool struct {
 	ContainerRuntime          string                   `json:"containerRuntime"`
 	ContainerRuntimeConfig    agentConfigRuntimeConfig `json:"containerRuntimeConfig"`
 	GPUShareMultiplier        uint32                   `json:"gpuShareMultiplier,omitempty"`
+	GPUShareComputeLimit      bool                     `json:"gpuShareComputeLimit,omitempty"`
 	GPUVirtualized            bool                     `json:"gpuVirtualized"`
 	ContainerStartConcurrency int                      `json:"containerStartConcurrency"`
 	NetworkPreallocation      bool                     `json:"networkPreallocation"`
@@ -297,6 +298,7 @@ func newAgentWorkerConfig(bootstrap bootstrapConfig, slot *pb.AgentWorkerSlot) a
 					ContainerRuntime:          poolRuntime,
 					ContainerRuntimeConfig:    agentRuntimeConfig,
 					GPUShareMultiplier:        poolConfig.GetGpuShareMultiplier(),
+					GPUShareComputeLimit:      poolConfig.GetGpuShareComputeLimit(),
 					GPUVirtualized:            poolConfig.GetGpuVirtualized(),
 					ContainerStartConcurrency: int(slot.ContainerStartConcurrency),
 					NetworkPreallocation:      networkPreallocation,

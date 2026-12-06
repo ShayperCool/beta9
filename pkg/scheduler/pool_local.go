@@ -576,6 +576,10 @@ func (wpc *LocalKubernetesWorkerPoolController) getWorkerEnvironment(workerId st
 			Value: strconv.FormatUint(uint64(wpc.workerPoolConfig.GPUShareMultiplier.Effective()), 10),
 		},
 		{
+			Name:  types.WorkerGPUShareComputeLimitEnv,
+			Value: strconv.FormatBool(wpc.workerPoolConfig.GPUShareComputeLimit),
+		},
+		{
 			Name: "POD_UID",
 			ValueFrom: &corev1.EnvVarSource{
 				FieldRef: &corev1.ObjectFieldSelector{

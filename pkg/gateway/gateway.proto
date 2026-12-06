@@ -1817,6 +1817,7 @@ message AgentPoolRuntimeConfig {
   string config_group = 9;
   bool gpu_virtualized = 10;
   uint32 gpu_share_multiplier = 11;
+  bool gpu_share_compute_limit = 12;
 }
 
 message GetAgentPoolVirtualizationRequest { string agent_token = 1; }

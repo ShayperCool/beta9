@@ -149,3 +149,44 @@ func TestAgentWorkerOptionsWithoutVFIO(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentWorkerGPUShareArgsAndConfig(t *testing.T) {
+	slotDefault := &pb.AgentWorkerSlot{
+		PoolName:         "gpu-shared",
+		ContainerRuntime: "runc",
+		Mode:             string(types.PoolModeExternal),
+		GpuCount:         1,
+		GpuAssignment:    "0",
+		PoolConfig: &pb.AgentPoolRuntimeConfig{
+			GpuShareMultiplier: 4,
+		},
+	}
+	argsDefault, err := dockerRunArgs("worker", "worker:stable", "", "/tmp/config.json", bootstrapConfig{}, slotDefault, workerDirs{}, workerContainerResourceLimits{})
+	require.NoError(t, err)
+	require.True(t, containsArg(argsDefault, "-e", types.WorkerGPUShareMultiplierEnv+"=4"))
+	require.False(t, containsArg(argsDefault, "-e", types.WorkerGPUShareComputeLimitEnv+"=true"))
+
+	cfgDefault := newAgentWorkerConfig(bootstrapConfig{}, slotDefault)
+	require.Equal(t, uint32(4), cfgDefault.Worker.Pools["gpu-shared"].GPUShareMultiplier)
+	require.False(t, cfgDefault.Worker.Pools["gpu-shared"].GPUShareComputeLimit)
+
+	slotWithLimit := &pb.AgentWorkerSlot{
+		PoolName:         "gpu-shared",
+		ContainerRuntime: "runc",
+		Mode:             string(types.PoolModeExternal),
+		GpuCount:         1,
+		GpuAssignment:    "0",
+		PoolConfig: &pb.AgentPoolRuntimeConfig{
+			GpuShareMultiplier:   4,
+			GpuShareComputeLimit: true,
+		},
+	}
+	argsWithLimit, err := dockerRunArgs("worker", "worker:stable", "", "/tmp/config.json", bootstrapConfig{}, slotWithLimit, workerDirs{}, workerContainerResourceLimits{})
+	require.NoError(t, err)
+	require.True(t, containsArg(argsWithLimit, "-e", types.WorkerGPUShareMultiplierEnv+"=4"))
+	require.True(t, containsArg(argsWithLimit, "-e", types.WorkerGPUShareComputeLimitEnv+"=true"))
+
+	cfgWithLimit := newAgentWorkerConfig(bootstrapConfig{}, slotWithLimit)
+	require.Equal(t, uint32(4), cfgWithLimit.Worker.Pools["gpu-shared"].GPUShareMultiplier)
+	require.True(t, cfgWithLimit.Worker.Pools["gpu-shared"].GPUShareComputeLimit)
+}

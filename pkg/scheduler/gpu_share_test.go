@@ -53,7 +53,7 @@ func TestLocalKubernetesWorkerPoolGPUShareMultiplier(t *testing.T) {
 	assert.Equal(t, uint32(4), worker.TotalGpuCount)
 	assert.Equal(t, uint32(4), worker.FreeGpuCount)
 
-	var gpuCountEnv, shareMultEnv string
+	var gpuCountEnv, shareMultEnv, computeLimitEnv string
 	for _, e := range job.Spec.Template.Spec.Containers[0].Env {
 		if e.Name == types.WorkerGPUCountEnv {
 			gpuCountEnv = e.Value
@@ -61,9 +61,23 @@ func TestLocalKubernetesWorkerPoolGPUShareMultiplier(t *testing.T) {
 		if e.Name == types.WorkerGPUShareMultiplierEnv {
 			shareMultEnv = e.Value
 		}
+		if e.Name == types.WorkerGPUShareComputeLimitEnv {
+			computeLimitEnv = e.Value
+		}
 	}
 	assert.Equal(t, "1", gpuCountEnv)
 	assert.Equal(t, "4", shareMultEnv)
+	assert.Equal(t, "false", computeLimitEnv)
+
+	wpc.workerPoolConfig.GPUShareComputeLimit = true
+	jobWithCap, _ := wpc.createWorkerJob("w-2", 4000, 16384, "L4", 1, "tok")
+	computeLimitEnv = ""
+	for _, e := range jobWithCap.Spec.Template.Spec.Containers[0].Env {
+		if e.Name == types.WorkerGPUShareComputeLimitEnv {
+			computeLimitEnv = e.Value
+		}
+	}
+	assert.Equal(t, "true", computeLimitEnv)
 }
 
 func TestAgentWorkerPoolGPUShareMultiplierCapacityAndShortfall(t *testing.T) {

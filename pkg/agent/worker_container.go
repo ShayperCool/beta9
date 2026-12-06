@@ -113,6 +113,9 @@ func dockerRunArgs(name, image, imageID, configPath string, bootstrap bootstrapC
 	}
 	if multiplier := slot.GetPoolConfig().GetGpuShareMultiplier(); multiplier > 1 {
 		env[types.WorkerGPUShareMultiplierEnv] = strconv.FormatUint(uint64(multiplier), 10)
+		if slot.GetPoolConfig().GetGpuShareComputeLimit() {
+			env[types.WorkerGPUShareComputeLimitEnv] = "true"
+		}
 	}
 	if slot.ContainerStartConcurrency > 0 {
 		env[types.WorkerStartConcurrencyEnv] = strconv.FormatUint(uint64(slot.ContainerStartConcurrency), 10)

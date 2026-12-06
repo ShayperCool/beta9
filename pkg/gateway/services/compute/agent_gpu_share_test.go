@@ -13,8 +13,9 @@ func TestAgentWorkerSlotKeepsPhysicalGPUCountAndPropagatesMultiplier(t *testing.
 	poolCfg := types.WorkerPoolConfig{
 		Mode:               types.PoolModeExternal,
 		GPUType:            "L4",
-		ContainerRuntime:   types.ContainerRuntimeRunc.String(),
-		GPUShareMultiplier: 4,
+		ContainerRuntime:     types.ContainerRuntimeRunc.String(),
+		GPUShareMultiplier:   4,
+		GPUShareComputeLimit: true,
 	}
 	agentState := &model.AgentTokenState{
 		WorkspaceID:           "ws-1",
@@ -47,8 +48,10 @@ func TestAgentWorkerSlotKeepsPhysicalGPUCountAndPropagatesMultiplier(t *testing.
 	assert.Equal(t, uint32(1), slot.GPUCount, "slot must keep physical GPU count for docker --gpus")
 	require.NotNil(t, slot.PoolConfig)
 	assert.Equal(t, types.GPUShareMultiplier(4), slot.PoolConfig.GPUShareMultiplier)
+	assert.True(t, slot.PoolConfig.GPUShareComputeLimit)
 
 	protoSlot := agentWorkerSlotToProto(slot, "tok-secret")
 	assert.Equal(t, uint32(1), protoSlot.GetGpuCount())
 	assert.Equal(t, uint32(4), protoSlot.GetPoolConfig().GetGpuShareMultiplier())
+	assert.True(t, protoSlot.GetPoolConfig().GetGpuShareComputeLimit())
 }

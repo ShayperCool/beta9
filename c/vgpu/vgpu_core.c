@@ -220,9 +220,13 @@ static void vgpu_init_internal(void) {
     if (g_share_den == 0) g_share_den = 1;
     if (g_share_num > g_share_den) g_share_num = g_share_den;
 
-    uint64_t default_sm = (g_share_den > 1) ? (100ULL * g_share_num / g_share_den) : 100ULL;
-    if (default_sm < 1) default_sm = 1;
-    g_sm_limit_pct = parse_env_u64("BETA9_VGPU_SM_LIMIT_PERCENT", default_sm);
+    /*
+     * Compute/render duty-cycle throttling is opt-in (default 100% = native
+     * NVIDIA hardware time-slicing without userspace nanosleep pauses) so
+     * interactive graphics/desktop/game workloads avoid frame-pacing stalls.
+     * Set BETA9_VGPU_SM_LIMIT_PERCENT (< 100) to enable proportional throttling.
+     */
+    g_sm_limit_pct = parse_env_u64("BETA9_VGPU_SM_LIMIT_PERCENT", 100ULL);
     if (g_sm_limit_pct < 1) g_sm_limit_pct = 1;
     if (g_sm_limit_pct > 100) g_sm_limit_pct = 100;
 

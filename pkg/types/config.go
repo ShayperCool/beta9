@@ -720,6 +720,7 @@ type WorkerPoolConfig struct {
 	CPUAffinityEnforced       bool                              `key:"cpuAffinityEnforced" json:"cpu_affinity_enforced"`
 	CPUShareMultiplier        CPUShareMultiplier                `key:"cpuShareMultiplier" json:"cpu_share_multiplier,omitempty"`
 	GPUShareMultiplier        GPUShareMultiplier                `key:"gpuShareMultiplier" json:"gpu_share_multiplier,omitempty"`
+	GPUShareComputeLimit      bool                              `key:"gpuShareComputeLimit" json:"gpu_share_compute_limit,omitempty"`
 	GPUVirtualized            bool                              `key:"gpuVirtualized" json:"gpu_virtualized"`
 	ContainerStartConcurrency int                               `key:"containerStartConcurrency" json:"container_start_concurrency"`
 	NetworkPreallocation      *bool                             `key:"networkPreallocation" json:"network_preallocation"`

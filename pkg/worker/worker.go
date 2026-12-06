@@ -717,13 +717,17 @@ func NewWorker() (_ *Worker, err error) {
 	if err != nil {
 		return nil, err
 	}
+	gpuShareComputeLimit, err := resolveWorkerGPUShareComputeLimit(poolConfig)
+	if err != nil {
+		return nil, err
+	}
 
 	var containerGPUManager GPUManager
 	if gpuCount > 0 && !gpuVirtualized && !defaultRuntime.Capabilities().GPU {
 		return nil, fmt.Errorf("runtime %s has no GPU inventory", defaultRuntime.Name())
 	}
 	if defaultRuntime.Capabilities().CDI {
-		containerGPUManager = NewContainerNvidiaManagerWithSharing(uint32(gpuCount), defaultRuntime.Name(), gpuShareMultiplier)
+		containerGPUManager = NewContainerNvidiaManagerWithSharing(uint32(gpuCount), defaultRuntime.Name(), gpuShareMultiplier, gpuShareComputeLimit)
 	}
 
 	worker := &Worker{
@@ -992,6 +996,18 @@ func resolveWorkerGPUShareMultiplier(poolConfig types.WorkerPoolConfig) (types.G
 		return 0, err
 	}
 	return multiplier, nil
+}
+
+func resolveWorkerGPUShareComputeLimit(poolConfig types.WorkerPoolConfig) (bool, error) {
+	enabled := poolConfig.GPUShareComputeLimit
+	if raw := strings.TrimSpace(os.Getenv(types.WorkerGPUShareComputeLimitEnv)); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return false, fmt.Errorf("invalid %s=%q: %w", types.WorkerGPUShareComputeLimitEnv, raw, err)
+		}
+		enabled = parsed
+	}
+	return enabled, nil
 }
 
 func containerStartLimitWithEnvOverride(limit int) int {

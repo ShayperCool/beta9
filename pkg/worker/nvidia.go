@@ -103,6 +103,7 @@ type ContainerNvidiaManager struct {
 	gpuSharesMap           *common.SafeMap[map[int]uint32]
 	gpuCount               uint32
 	gpuShareMultiplier     types.GPUShareMultiplier
+	gpuShareComputeLimit   bool
 	vgpuLibraryPath        string
 	vgpuVulkanLayerPath    string
 	vgpuStateDir           string
@@ -114,10 +115,10 @@ type ContainerNvidiaManager struct {
 }
 
 func NewContainerNvidiaManager(gpuCount uint32, runtimeName string) GPUManager {
-	return NewContainerNvidiaManagerWithSharing(gpuCount, runtimeName, 1)
+	return NewContainerNvidiaManagerWithSharing(gpuCount, runtimeName, 1, false)
 }
 
-func NewContainerNvidiaManagerWithSharing(gpuCount uint32, runtimeName string, shareMultiplier types.GPUShareMultiplier) GPUManager {
+func NewContainerNvidiaManagerWithSharing(gpuCount uint32, runtimeName string, shareMultiplier types.GPUShareMultiplier, computeLimit bool) GPUManager {
 	if gpuCount > 0 {
 		// gVisor skips linker-cache scans that defeat lazy image reads, and
 		// agent-hosted machines lack nvidia-persistenced. runc keeps the stock spec.
@@ -139,6 +140,7 @@ func NewContainerNvidiaManagerWithSharing(gpuCount uint32, runtimeName string, s
 	log.Info().
 		Str("resolved_visible_devices", visibleDevices).
 		Uint32("gpu_share_multiplier", shareMultiplier.Effective()).
+		Bool("gpu_share_compute_limit", computeLimit).
 		Msg("resolved NVIDIA_VISIBLE_DEVICES for GPU filtering")
 
 	return &ContainerNvidiaManager{
@@ -146,6 +148,7 @@ func NewContainerNvidiaManagerWithSharing(gpuCount uint32, runtimeName string, s
 		gpuSharesMap:           common.NewSafeMap[map[int]uint32](),
 		gpuCount:               gpuCount,
 		gpuShareMultiplier:     shareMultiplier,
+		gpuShareComputeLimit:   computeLimit,
 		vgpuLibraryPath:        vgpuLibPath,
 		vgpuVulkanLayerPath:    vgpuLayerPath,
 		vgpuStateDir:           defaultVGPUStateDir,
@@ -485,12 +488,19 @@ func (c *ContainerNvidiaManager) ConfigureSharedGPUContainer(containerId string,
 		shareNum = shareDen
 	}
 
-	smLimitPct := (100 * shareNum) / shareDen
-	if smLimitPct < 1 {
-		smLimitPct = 1
-	}
-	if smLimitPct > 100 {
-		smLimitPct = 100
+	// By default, shared GPU containers enforce hard VRAM quotas while letting
+	// the NVIDIA driver handle hardware time-slicing (SM limit = 100%, no
+	// userspace nanosleep pauses). Proportional duty-cycle throttling is opt-in
+	// via gpuShareComputeLimit.
+	smLimitPct := uint32(100)
+	if c.gpuShareComputeLimit {
+		smLimitPct = (100 * shareNum) / shareDen
+		if smLimitPct < 1 {
+			smLimitPct = 1
+		}
+		if smLimitPct > 100 {
+			smLimitPct = 100
+		}
 	}
 
 	// Query total VRAM from the host GPU (works on whole GPUs and AWS g6f
