@@ -315,6 +315,7 @@ func (wpc *LocalKubernetesWorkerPoolController) createWorkerJob(workerId string,
 	worker.Runtime = wpc.workerPoolConfig.ContainerRuntime
 	worker.BuildVersion = wpc.config.Worker.ImageTag
 	worker.Preemptable = wpc.workerPoolConfig.Preemptable
+	worker.GpuShareMultiplier = types.GPUShareMultiplier(wpc.workerPoolConfig.GPUShareMultiplier.Effective())
 	return job, worker
 }
 

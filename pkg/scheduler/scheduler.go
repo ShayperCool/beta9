@@ -1353,6 +1353,7 @@ func (s *Scheduler) selectWorkerFromWorkersByStatus(workers []*types.Worker, req
 	filteredWorkers = s.filterLivePrivateAgentWorkers(filteredWorkers, request)
 	filteredWorkers = s.filterWorkersByCPUTier(filteredWorkers, request)
 	filteredWorkers = filterWorkersByResources(filteredWorkers, request) // Filter workers resource requirements
+	filteredWorkers = s.filterWorkersByGPUShare(filteredWorkers, request)
 	filteredWorkers = s.filterWorkersByFlags(filteredWorkers, request)   // Filter workers by flags
 	filteredWorkers = filterWorkersByStatus(filteredWorkers, status)     // Filter workers by lifecycle status
 	filteredWorkers = s.filterStalledWorkers(filteredWorkers)            // A worker that has been starting for too long is not capacity to wait for
@@ -1364,14 +1365,14 @@ func (s *Scheduler) selectWorkerFromWorkersByStatus(workers []*types.Worker, req
 	tier := request.CPUTier()
 	scoredWorkers := make([]scoredWorker, 0, len(filteredWorkers))
 	for _, worker := range filteredWorkers {
-		pool, _ := s.PoolConfig(workerPoolSelector(worker))
+		pool, _ := s.workerPoolConfig(worker)
 		routeRank, _ := route.rankOf(worker)
 		scoredWorkers = append(scoredWorkers, scoredWorker{
 			worker:       worker,
 			overflow:     tier.Overflows(pool),
 			routeRank:    routeRank,
 			storageRank:  s.storagePreferenceRank(worker, request),
-			evictionRank: evictionRankForWorker(worker, request, tier.CPUReservation(pool, request.Cpu)),
+			evictionRank: evictionRankForWorkerInPool(worker, request, tier.CPUReservation(pool, request.Cpu), s.workerGPUShareMultiplier(worker)),
 			score:        scoreWorkerForRequest(worker, request),
 			offKind:      worker.Preemptable != (hoursLost(request) < 1),
 			free:         workerFreeCapacityScore(worker, request),
@@ -1384,16 +1385,38 @@ func (s *Scheduler) selectWorkerFromWorkersByStatus(workers []*types.Worker, req
 // evictionRankForWorker is 0 when the request, taking cpu, fits in the worker's
 // free capacity and 1 when it only fits by evicting containers.
 func evictionRankForWorker(worker *types.Worker, request *types.ContainerRequest, cpu int64) int32 {
+	return evictionRankForWorkerInPool(worker, request, cpu, 0)
+}
+
+func evictionRankForWorkerInPool(worker *types.Worker, request *types.ContainerRequest, cpu int64, gpuShare types.GPUShareMultiplier) int32 {
 	if worker == nil || request == nil || !request.MayEvict() {
 		return 0
 	}
 	if worker.FreeCpu < cpu || worker.FreeMemory < capacityMemoryForScheduling(request) {
 		return 1
 	}
-	if request.RequiresGPU() && worker.FreeGpuCount < gpuCountForScheduling(request) {
+	if request.RequiresGPU() && !gpuShare.GuaranteedFit(worker.TotalGpuCount, worker.FreeGpuCount, gpuCountForScheduling(request)) {
 		return 1
 	}
 	return 0
+}
+
+func (s *Scheduler) filterWorkersByGPUShare(workers []*types.Worker, request *types.ContainerRequest) []*types.Worker {
+	if len(workers) == 0 || request == nil || !request.RequiresGPU() {
+		return workers
+	}
+	gpuCount := gpuCountForScheduling(request)
+	filtered := make([]*types.Worker, 0, len(workers))
+	for _, worker := range workers {
+		if gpuShare := s.workerGPUShareMultiplier(worker); gpuShare.Enabled() {
+			_, _, freeGPU := schedulableCapacity(worker, request)
+			if !gpuShare.GuaranteedFit(worker.TotalGpuCount, freeGPU, gpuCount) {
+				continue
+			}
+		}
+		filtered = append(filtered, worker)
+	}
+	return filtered
 }
 
 func (s *Scheduler) storagePreferenceRank(worker *types.Worker, request *types.ContainerRequest) int32 {

@@ -32,10 +32,18 @@ func (w *Worker) collectAndSendContainerMetrics(ctx context.Context, request *ty
 	defer ticker.Stop()
 
 	var gpuDevices []int
+	var sharedGPUMemReader func() (uint64, uint64, bool)
 	if manager := w.gpuManagerForRequest(request); manager != nil {
 		gpuDevices = manager.GetContainerGPUDevices(request.ContainerId)
+		if provider, ok := manager.(SharedGPUMemoryStatsProvider); ok {
+			cid := request.ContainerId
+			sharedGPUMemReader = func() (uint64, uint64, bool) {
+				return provider.GetContainerGPUMemoryStats(cid)
+			}
+		}
 	}
 	monitor := NewProcessMonitor(containerPid, spec.Linux.Resources.Devices, gpuDevices)
+	monitor.sharedGPUMemReader = sharedGPUMemReader
 	monitor.Prime()
 	lastCollectedAt := time.Now()
 
@@ -107,8 +115,9 @@ type ProcessMonitor struct {
 	lastCPUByPID     map[int32]float64
 	hasCPUBaseline   bool
 	lastCPUSampledAt time.Time
-	gpuInfoClient    GPUInfoClient
-	gpuDeviceIds     []int
+	gpuInfoClient      GPUInfoClient
+	gpuDeviceIds       []int
+	sharedGPUMemReader func() (uint64, uint64, bool)
 }
 
 func NewProcessMonitor(pid int, devices []specs.LinuxDeviceCgroup, gpuDeviceIds []int) *ProcessMonitor {
@@ -163,6 +172,13 @@ func (m *ProcessMonitor) GetStatistics() (*ProcessStats, error) {
 
 func (m *ProcessMonitor) fetchGPUMemory() *GPUInfoStat {
 	stat := &GPUInfoStat{}
+	if m.sharedGPUMemReader != nil {
+		if used, total, ok := m.sharedGPUMemReader(); ok {
+			stat.MemoryUsed = used
+			stat.MemoryTotal = total
+			return stat
+		}
+	}
 
 	for _, device := range m.gpuDeviceIds {
 		stats, err := m.gpuInfoClient.GetGPUMemoryUsage(device)

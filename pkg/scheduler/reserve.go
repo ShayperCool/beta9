@@ -413,6 +413,9 @@ func takeCapacityOf(placeholder, worker *types.Worker) {
 	if worker.Gpu != "" {
 		placeholder.Gpu = worker.Gpu
 	}
+	if worker.GpuShareMultiplier > 0 {
+		placeholder.GpuShareMultiplier = worker.GpuShareMultiplier
+	}
 }
 
 func (p *provisioningTracker) selectInFlightWorkerLocked(s *Scheduler, request *types.ContainerRequest) *types.Worker {
@@ -490,6 +493,7 @@ func (s *Scheduler) newProvisioningReservation(request *types.ContainerRequest, 
 	}
 	worker := pendingWorker(fmt.Sprintf("provisioning-%s-%d", pool.Name, sequence), cpu, size.memory, gpu, gpuCount)
 	worker.PoolName = pool.Name
+	worker.GpuShareMultiplier = types.GPUShareMultiplier(pool.Config.GPUShareMultiplier.Effective())
 	worker.RequiresPoolSelector = pool.Controller.RequiresPoolSelector()
 	worker.Runtime = pool.Controller.ContainerRuntime()
 	worker.BuildVersion = s.config.Worker.ImageTag
@@ -535,15 +539,65 @@ func (s *Scheduler) reserveWorkerCapacity(worker *types.Worker, request *types.C
 	}
 
 	if request.RequiresGPU() {
-		if freeGPU < request.GpuCount {
+		var minFree uint32 = request.GpuCount
+		if gpuShare := s.workerGPUShareMultiplier(worker); gpuShare.Enabled() {
+			totalShares := worker.TotalGpuCount
+			if totalShares < freeGPU {
+				totalShares = freeGPU
+			}
+			var fitOK bool
+			minFree, fitOK = gpuShare.MinFreeForGuaranteedFit(totalShares, request.GpuCount)
+			if !fitOK {
+				return false
+			}
+		}
+		if freeGPU < minFree {
 			return false
 		}
-		worker.FreeGpuCount, worker.EvictableGpuCount = drawCapacity(worker.FreeGpuCount, worker.EvictableGpuCount, request.GpuCount)
+		if worker.FreeGpuCount < minFree {
+			// Request relies on evicting sibling GPU shares to reach minFree.
+			// Deduct evictNeed from EvictableGpuCount and consume idle shares
+			// without crediting not-yet-freed victim surplus back into FreeGpuCount
+			// (matching scheduleContainerRequestsScript).
+			evictNeed := minFree - worker.FreeGpuCount
+			fromEvict := min(worker.EvictableGpuCount, evictNeed)
+			worker.EvictableGpuCount -= fromEvict
+			worker.FreeGpuCount -= min(worker.FreeGpuCount, request.GpuCount)
+		} else {
+			worker.FreeGpuCount, worker.EvictableGpuCount = drawCapacity(worker.FreeGpuCount, worker.EvictableGpuCount, request.GpuCount)
+		}
 	}
 
 	worker.FreeCpu, worker.EvictableCpu = drawCapacity(worker.FreeCpu, worker.EvictableCpu, cpu)
 	worker.FreeMemory, worker.EvictableMemory = drawCapacity(worker.FreeMemory, worker.EvictableMemory, memory)
 	return true
+}
+
+func (s *Scheduler) workerGPUShareMultiplier(worker *types.Worker) types.GPUShareMultiplier {
+	if worker != nil && worker.GpuShareMultiplier > 0 {
+		return worker.GpuShareMultiplier
+	}
+	if cfg, ok := s.workerPoolConfig(worker); ok && cfg.GPUShareMultiplier.Enabled() {
+		return cfg.GPUShareMultiplier
+	}
+	return 0
+}
+
+func (s *Scheduler) workerPoolConfig(worker *types.Worker) (types.WorkerPoolConfig, bool) {
+	if s == nil || worker == nil {
+		return types.WorkerPoolConfig{}, false
+	}
+	selector := workerPoolSelector(worker)
+	if workspaceOwned(worker) {
+		if pool, ok := s.privateAgentPool(worker.WorkspaceId, selector); ok && pool != nil {
+			return pool.Config, true
+		}
+	}
+	if cfg, ok := s.PoolConfig(selector); ok {
+		return cfg, true
+	}
+	cfg, ok := s.config.Worker.Pools[selector]
+	return cfg, ok
 }
 
 // drawCapacity takes need from free first and the shortfall from evictable.

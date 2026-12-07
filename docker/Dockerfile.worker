@@ -182,9 +182,10 @@ EOT
 # ========================
 FROM ${MICROVM_IMAGE} AS microvm
 
-# libbeta9_vgpu.so (built on ubuntu:22.04/glibc 2.35 matching the worker image)
+# libbeta9_vgpu.so (built on ubuntu:18.04 so glibc symbol versions stay <= 2.17/2.27
+# and LD_PRELOAD works inside older user containers such as Ubuntu 20.04 / Debian 11 / RHEL 8)
 # ========================
-FROM ubuntu:22.04 AS vgpu
+FROM ubuntu:18.04 AS vgpu
 
 WORKDIR /src/vgpu
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev make

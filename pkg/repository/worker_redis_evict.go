@@ -191,18 +191,45 @@ func chooseVictims(states []*types.ContainerState, worker *types.Worker, deficit
 	return victims, nil
 }
 
+// workerGPUShareMultiplier resolves the active GPU share multiplier for a
+// worker, preferring the multiplier stored directly on the worker record
+// (supporting dynamic/private agent pools) and falling back to static config.
+func (r *WorkerRedisRepository) workerGPUShareMultiplier(worker *types.Worker) types.GPUShareMultiplier {
+	if worker == nil {
+		return 0
+	}
+	if worker.GpuShareMultiplier > 0 {
+		return worker.GpuShareMultiplier
+	}
+	if worker.PoolSelector != "" {
+		if pool, ok := r.config.Pools[worker.PoolSelector]; ok && pool.GPUShareMultiplier.Enabled() {
+			return pool.GPUShareMultiplier
+		}
+	}
+	if worker.PoolName != "" {
+		if pool, ok := r.config.Pools[worker.PoolName]; ok && pool.GPUShareMultiplier.Enabled() {
+			return pool.GPUShareMultiplier
+		}
+	}
+	return 0
+}
+
 // requestDependencies assigns each request only the victims whose capacity it
 // consumes: idle capacity first, so a request that fits what is free carries
-// no eviction dependency.
-func requestDependencies(queued []queuedContainerRequest, free [3]int64, victims []evictionVictim) (map[string][]string, map[string]uint32) {
+// no eviction dependency. On shared multi-GPU workers, a request that relies on
+// eviction to reach MinFreeForGuaranteedFit also depends on those victims.
+func requestDependencies(queued []queuedContainerRequest, free [3]int64, victims []evictionVictim, gpuShare types.GPUShareMultiplier, totalGPU uint32) (map[string][]string, map[string]uint32) {
 	deps := make(map[string][]string, len(queued))
 	drains := make(map[string]uint32, len(queued))
 	remaining := make([][3]int64, len(victims))
 	for i, v := range victims {
 		remaining[i] = [3]int64{v.cpu, v.memory, int64(v.gpu)}
 	}
-	// Requests that may not evict are placed first: they were validated to
-	// fit idle capacity and must never be charged to a victim.
+	// For CPU/memory (and non-shared GPU), requests that may not evict are
+	// evaluated first so they draw idle capacity and are never charged to a
+	// victim. On shared GPU workers, GPU shares are evaluated in exact queued
+	// (delivery) order to match reserveWorkerCapacity, ScheduleContainerRequests,
+	// and the worker's delivery-ordered GPU reservation.
 	order := make([]*types.ContainerRequest, 0, len(queued))
 	for _, q := range queued {
 		if !q.request.MayEvict() {
@@ -214,9 +241,27 @@ func requestDependencies(queued []queuedContainerRequest, free [3]int64, victims
 			order = append(order, q.request)
 		}
 	}
+	attachedByReq := make(map[string]map[int]bool, len(queued))
+	attachVictim := func(containerID string, vi int) {
+		set := attachedByReq[containerID]
+		if set == nil {
+			set = make(map[int]bool)
+			attachedByReq[containerID] = set
+		}
+		if set[vi] {
+			return
+		}
+		set[vi] = true
+		deps[containerID] = append(deps[containerID], victims[vi].containerID)
+		drains[containerID] = max(drains[containerID], victims[vi].drainSeconds)
+	}
+
 	for _, request := range order {
-		need := [3]int64{request.CapacityCpu(), capacityMemoryForRequest(request),
-			int64(gpuCountForCapacity(request.Gpu, request.GpuRequest, request.GpuCount))}
+		reqGPU := int64(0)
+		if !gpuShare.Enabled() {
+			reqGPU = int64(gpuCountForCapacity(request.Gpu, request.GpuRequest, request.GpuCount))
+		}
+		need := [3]int64{request.CapacityCpu(), capacityMemoryForRequest(request), reqGPU}
 		for axis := range need {
 			take := min(need[axis], max(free[axis], 0))
 			free[axis] -= take
@@ -239,8 +284,68 @@ func requestDependencies(queued []queuedContainerRequest, free [3]int64, victims
 				}
 			}
 			if used {
-				deps[request.ContainerId] = append(deps[request.ContainerId], victims[i].containerID)
-				drains[request.ContainerId] = max(drains[request.ContainerId], victims[i].drainSeconds)
+				attachVictim(request.ContainerId, i)
+			}
+		}
+	}
+
+	if gpuShare.Enabled() {
+		multiGPUShared := totalGPU > gpuShare.Effective()
+		priorGPUVictims := make([]int, 0, len(victims))
+		priorGPUVictimSet := make(map[int]bool, len(victims))
+		remIdleGPU := max(free[2], 0)
+		for _, q := range queued {
+			request := q.request
+			reqGPU := int64(gpuCountForCapacity(request.Gpu, request.GpuRequest, request.GpuCount))
+			if reqGPU == 0 {
+				continue
+			}
+			minFree, _ := gpuShare.MinFreeForGuaranteedFit(totalGPU, uint32(reqGPU))
+			minNeeded := max(reqGPU, int64(minFree))
+			var depNeedGPU, consumeVictimGPU int64
+			if remIdleGPU >= minNeeded {
+				remIdleGPU -= reqGPU
+			} else {
+				// Deduct only idle GPU actually consumed (matching Lua commit);
+				// never credit not-yet-freed victim surplus back into remIdleGPU.
+				// Attach every victim needed to reach minNeeded, while keeping
+				// unconsumed victim surplus gated behind remaining[i][2] so any
+				// subsequent request in the batch using it also waits for drain.
+				depNeedGPU = minNeeded - remIdleGPU
+				consumeVictimGPU = max(reqGPU-remIdleGPU, 0)
+				remIdleGPU -= min(remIdleGPU, reqGPU)
+			}
+			if !request.MayEvict() {
+				continue
+			}
+			if multiGPUShared && len(priorGPUVictims) > 0 {
+				// On shared multi-GPU workers, a later evicting GPU request in
+				// the same batch must not unblock ahead of earlier GPU victims
+				// still draining, or it can fragment GPUs needed by earlier requests.
+				for _, vi := range priorGPUVictims {
+					attachVictim(request.ContainerId, vi)
+				}
+			}
+			for i := range victims {
+				if depNeedGPU <= 0 && consumeVictimGPU <= 0 {
+					break
+				}
+				if remaining[i][2] <= 0 {
+					continue
+				}
+				if depNeedGPU > 0 {
+					depNeedGPU -= min(depNeedGPU, remaining[i][2])
+				}
+				if consumeVictimGPU > 0 {
+					take := min(consumeVictimGPU, remaining[i][2])
+					remaining[i][2] -= take
+					consumeVictimGPU -= take
+				}
+				if multiGPUShared && !priorGPUVictimSet[i] {
+					priorGPUVictimSet[i] = true
+					priorGPUVictims = append(priorGPUVictims, i)
+				}
+				attachVictim(request.ContainerId, i)
 			}
 		}
 	}

@@ -139,7 +139,9 @@ var queryDevices = func() ([]byte, error) {
 // queryMIGDevices lists parent GPUs and MIG device UUIDs via `nvidia-smi -L`.
 // Only invoked when the worker's visible device assignment contains MIG UUIDs.
 var queryMIGDevices = func() ([]byte, error) {
-	cmd := exec.Command("nvidia-smi", "-L")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nvidia-smi", "-L")
 	return cmd.Output()
 }
 
@@ -446,10 +448,12 @@ func parseNvidiaSMIDevices(devices []byte) ([]nvidiaSMIDevice, error) {
 func (c *NvidiaInfoClient) GetGPUMemoryUsage(deviceIndex int) (GPUMemoryUsageStats, error) {
 	stats := GPUMemoryUsageStats{}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	command := "nvidia-smi"
 	commandArgs := []string{"--query-gpu=memory.total,memory.used", "--format=csv,noheader,nounits", fmt.Sprintf("--id=%d", deviceIndex)}
 
-	out, err := exec.Command(command, commandArgs...).Output()
+	out, err := exec.CommandContext(ctx, command, commandArgs...).Output()
 	if err != nil {
 		return stats, fmt.Errorf("unable to invoke nvidia-smi: %v", err)
 	}
@@ -463,18 +467,18 @@ func (c *NvidiaInfoClient) GetGPUMemoryUsage(deviceIndex int) (GPUMemoryUsageSta
 			return stats, errors.New("unable to parse gpu memory info")
 		}
 
-		total, err := strconv.ParseInt(strings.Trim(fields[0], " "), 10, 64)
+		total, err := strconv.ParseInt(strings.TrimSpace(fields[0]), 10, 64)
 		if err != nil {
 			return stats, fmt.Errorf("unable to parse total gpu memory: %v", err)
 		}
-
-		used, err := strconv.ParseInt(strings.Trim(fields[1], " "), 10, 64)
-		if err != nil {
-			return stats, fmt.Errorf("unable to parse used gpu memory: %v", err)
-		}
-
 		stats.TotalCapacity = total * 1024 * 1024
-		stats.UsedCapacity = used * 1024 * 1024
+
+		// Some GRID/vGPU/MIG environments report valid memory.total while
+		// memory.used is "[N/A]" or "[Not Supported]". Keep TotalCapacity even
+		// if UsedCapacity cannot be parsed.
+		if used, usedErr := strconv.ParseInt(strings.TrimSpace(fields[1]), 10, 64); usedErr == nil {
+			stats.UsedCapacity = used * 1024 * 1024
+		}
 	}
 
 	return stats, nil

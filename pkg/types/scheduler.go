@@ -137,6 +137,10 @@ type Worker struct {
 	// seconds. The worker repository sets it. Zero means unknown: the state
 	// was written by a release that did not record it.
 	CreatedAt int64 `json:"-" redis:"created_at" go2proto:"ignore"`
+	// GpuShareMultiplier records the worker's active GPU share multiplier so
+	// admission and eviction checks in the repository do not depend on static
+	// pool config maps (e.g. for dynamic/private agent pools).
+	GpuShareMultiplier GPUShareMultiplier `json:"-" redis:"gpu_share_multiplier" go2proto:"ignore"`
 }
 
 type WorkerKeepAlive struct {
@@ -308,6 +312,96 @@ func (m GPUShareMultiplier) Physical(schedulable uint32) uint32 {
 	}
 	eff := m.Effective()
 	return (schedulable + eff - 1) / eff
+}
+
+// MinFreeForGuaranteedFit returns the minimum free GPU shares required
+// BEFORE placing requestedShares on a worker with totalShares total capacity
+// so the worker is mathematically guaranteed not to fail from per-GPU
+// fragmentation. Returns (0, false) when requestedShares is structurally
+// impossible on this pool/worker (e.g. non-multiple multi-GPU request or
+// requestedShares > totalShares).
+func (m GPUShareMultiplier) MinFreeForGuaranteedFit(totalShares, requestedShares uint32) (uint32, bool) {
+	if requestedShares == 0 {
+		return 0, true
+	}
+	if !m.Enabled() {
+		if totalShares > 0 && requestedShares > totalShares {
+			return 0, false
+		}
+		return requestedShares, true
+	}
+	mult := m.Effective()
+	if requestedShares > mult && requestedShares%mult != 0 {
+		return 0, false
+	}
+	if totalShares > 0 && requestedShares > totalShares {
+		return 0, false
+	}
+	if totalShares <= mult || requestedShares == 1 {
+		return requestedShares, true
+	}
+	physicalGPUs := totalShares / mult
+	if physicalGPUs <= 1 {
+		return requestedShares, true
+	}
+	if requestedShares > mult {
+		neededGPUs := requestedShares / mult
+		if neededGPUs > physicalGPUs {
+			return 0, false
+		}
+		maxUsed := physicalGPUs - neededGPUs
+		return totalShares - maxUsed, true
+	}
+	minFree := uint64(physicalGPUs)*uint64(requestedShares-1) + 1
+	if minFree > uint64(totalShares) {
+		return 0, false
+	}
+	return uint32(minFree), true
+}
+
+// GuaranteedFit reports whether a worker with totalShares total GPU share
+// capacity and freeShares remaining is mathematically guaranteed to place a
+// request for requestedShares without failing due to per-GPU fragmentation.
+func (m GPUShareMultiplier) GuaranteedFit(totalShares, freeShares, requestedShares uint32) bool {
+	if requestedShares == 0 {
+		return true
+	}
+	if freeShares < requestedShares {
+		return false
+	}
+	if totalShares < freeShares {
+		totalShares = freeShares
+	}
+	minFree, ok := m.MinFreeForGuaranteedFit(totalShares, requestedShares)
+	return ok && freeShares >= minFree
+}
+
+// MaxGuaranteedFit returns the largest valid GPU share request (at most
+// freeShares) that is mathematically guaranteed to fit on a worker with
+// totalShares total capacity and freeShares remaining.
+func (m GPUShareMultiplier) MaxGuaranteedFit(totalShares, freeShares uint32) uint32 {
+	if freeShares == 0 {
+		return 0
+	}
+	if !m.Enabled() {
+		return freeShares
+	}
+	if totalShares < freeShares {
+		totalShares = freeShares
+	}
+	mult := m.Effective()
+	for k := freeShares / mult; k >= 2; k-- {
+		candidate := k * mult
+		if m.GuaranteedFit(totalShares, freeShares, candidate) {
+			return candidate
+		}
+	}
+	for n := min(freeShares, mult); n >= 1; n-- {
+		if m.GuaranteedFit(totalShares, freeShares, n) {
+			return n
+		}
+	}
+	return 0
 }
 
 type ContainerStatus string

@@ -248,9 +248,23 @@ func TestGPUShareMultiplier(t *testing.T) {
 	// Pool validation rejects incompatible GPU sharing combinations.
 	require.NoError(t, (WorkerPoolConfig{GPUType: "L4", ContainerRuntime: "runc", GPUShareMultiplier: 4}).Validate())
 	require.NoError(t, (WorkerPoolConfig{GPUType: "L4", ContainerRuntime: "gvisor", GPUShareMultiplier: 4}).Validate())
+	require.Error(t, (WorkerPoolConfig{ContainerRuntime: "runc", GPUShareMultiplier: 4}).Validate())
 	require.Error(t, (WorkerPoolConfig{GPUType: "L4", GPUShareMultiplier: 17}).Validate())
 	require.Error(t, (WorkerPoolConfig{GPUType: "L4", GPUShareMultiplier: 4, GPUVirtualized: true}).Validate())
 	require.Error(t, (WorkerPoolConfig{GPUType: "L4", ContainerRuntime: "microvm", GPUShareMultiplier: 4}).Validate())
+	require.Error(t, (WorkerPoolConfig{GPUType: "L4", ContainerRuntime: "runc", GPUShareMultiplier: 4, ManagedEndpoints: WorkerPoolManagedEndpointsConfig{Enabled: true}}).Validate())
+	require.Error(t, (WorkerPoolConfig{GPUType: "L4", ContainerRuntime: "runc", GPUShareMultiplier: 4, CRIUEnabled: true}).Validate())
+
+	// AppConfig.Validate must also reject inherited worker.containerRuntime=microvm.
+	appCfg := AppConfig{
+		Worker: WorkerConfig{
+			ContainerRuntime: ContainerRuntimeMicroVM.String(),
+			Pools: map[string]WorkerPoolConfig{
+				"shared-gpu": {GPUType: "L4", GPUShareMultiplier: 4},
+			},
+		},
+	}
+	require.Error(t, appCfg.Validate())
 }
 
 func TestContainerStateSaysWhatItWaitsFor(t *testing.T) {

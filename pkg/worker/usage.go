@@ -33,6 +33,7 @@ type WorkerUsageMetrics struct {
 	containerCostClient *clients.ContainerCostClient
 	usageRecorder       ContainerUsageRecorder
 	gpuType             string
+	gpuShareMultiplier  types.GPUShareMultiplier
 	poolMode            types.PoolMode
 	openMeterMetadata   bool
 	now                 func() time.Time
@@ -442,6 +443,9 @@ func (wm *WorkerUsageMetrics) containerMetricLabels(interval containerUsageInter
 		"duration_ms":     interval.duration.Milliseconds(),
 		"pricing_version": interval.quote.PricingVersion,
 	}
+	if wm.gpuShareMultiplier.Enabled() {
+		labels["gpu_share_multiplier"] = wm.gpuShareMultiplier.Effective()
+	}
 	if wm.openMeterMetadata {
 		labels["interval_start"] = interval.start.Format(time.RFC3339Nano)
 		labels["interval_end"] = interval.end.Format(time.RFC3339Nano)
@@ -487,7 +491,7 @@ func (wm *WorkerUsageMetrics) getContainerCostQuote(request *types.ContainerRequ
 	if wm.quoteProvider != nil {
 		quote, err = wm.quoteProvider(ctx, request)
 	} else {
-		quote, err = wm.containerCostClient.GetContainerCostQuote(ctx, request)
+		quote, err = wm.containerCostClient.GetContainerCostQuoteWithGPUShare(ctx, request, wm.gpuShareMultiplier.Effective())
 	}
 	if err != nil {
 		logger := log.Error()

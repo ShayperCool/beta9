@@ -7,6 +7,7 @@ import (
 
 	"github.com/beam-cloud/beta9/pkg/providers"
 	"github.com/beam-cloud/beta9/pkg/scheduler"
+	"github.com/beam-cloud/beta9/pkg/types"
 )
 
 // What a pool buys is worked out here, for everything it is short of at
@@ -57,12 +58,18 @@ func (c candidate) price() float64 { return float64(c.HourlyCostMicros) }
 type size [3]int64
 
 func sizeOf(need scheduler.MachineNeed) size {
-	return size{need.CPU, need.Memory, int64(need.GPUCount)}
+	return size{need.CPU, need.Memory, int64(need.EffectiveGPUShares())}
 }
 
-// roomOf is the room that a machine bought from the offer has.
+// roomOf is the room that a machine bought from the offer has (1x GPU shares).
 func roomOf(offer providers.Offer) size {
-	return size{offer.CPUMillicores, usableMemoryMB(offer.MemoryMB), int64(offer.GPUCount)}
+	return roomOfWithSharing(offer, 1)
+}
+
+// roomOfWithSharing is the room that a machine bought from the offer has,
+// scaling physical GPUs into schedulable GPU shares when gpuShare > 1.
+func roomOfWithSharing(offer providers.Offer, gpuShare types.GPUShareMultiplier) size {
+	return size{offer.CPUMillicores, usableMemoryMB(offer.MemoryMB), int64(gpuShare.Schedulable(offer.GPUCount))}
 }
 
 // fits is how many needs of this size the room holds.
@@ -165,13 +172,20 @@ func inOrder(a, b *candidate) int {
 // the scheduler's shortfall), so that what is left of a plan once its first
 // machine is bought is the plan for what is then short.
 func place(needs []weighed, machines ...*candidate) plan {
+	return placeWithSharing(needs, 1, machines...)
+}
+
+func placeWithSharing(needs []weighed, gpuShare types.GPUShareMultiplier, machines ...*candidate) plan {
 	p := plan{machines: machines}
 	free := make([]size, len(machines))
+	totalGPU := make([]uint32, len(machines))
 	for i, machine := range machines {
-		free[i] = roomOf(machine.Offer)
+		free[i] = roomOfWithSharing(machine.Offer, gpuShare)
+		totalGPU[i] = uint32(free[i][2])
 		p.cost += machine.price()
 	}
 	for _, need := range needs {
+		req := sizeOf(need.MachineNeed)
 		for i, machine := range machines {
 			if need.count == 0 {
 				break
@@ -179,8 +193,17 @@ func place(needs []weighed, machines ...*candidate) plan {
 			if machine.Spot && need.OnDemand {
 				continue
 			}
-			n := min(need.count, free[i].fits(sizeOf(need.MachineNeed)))
-			free[i] = free[i].with(-n, sizeOf(need.MachineNeed))
+			var n int
+			if gpuShare.Enabled() && machine.Offer.GPUCount > 1 && req[2] > 1 {
+				for n < need.count && free[i][0] >= req[0] && free[i][1] >= req[1] &&
+					gpuShare.GuaranteedFit(totalGPU[i], uint32(free[i][2]), uint32(req[2])) {
+					free[i] = free[i].with(-1, req)
+					n++
+				}
+			} else {
+				n = min(need.count, free[i].fits(req))
+				free[i] = free[i].with(-n, req)
+			}
 			p.cost += float64(n) * need.on(machine)
 			need.count -= n
 		}
@@ -194,13 +217,18 @@ func place(needs []weighed, machines ...*candidate) plan {
 // solve returns the machines to buy for the needs, the first to buy first,
 // and none when nothing on offer that the limits allow takes any of them.
 func solve(needs []scheduler.MachineNeed, offers []*candidate, left headroom) []*candidate {
-	s := newSolver(needs, offers)
+	return solveWithSharing(needs, offers, left, 1)
+}
+
+func solveWithSharing(needs []scheduler.MachineNeed, offers []*candidate, left headroom, gpuShare types.GPUShareMultiplier) []*candidate {
+	s := newSolverWithSharing(needs, offers, gpuShare)
 	s.run(left)
 	return s.best.machines
 }
 
 // solver is the search for the best plan for needs.
 type solver struct {
+	gpuShare types.GPUShareMultiplier
 	// needs are those that something on offer holds, the hardest first.
 	needs  []weighed
 	offers []*candidate
@@ -208,7 +236,7 @@ type solver struct {
 	// each is on the offer that suits it best.
 	least float64
 	// demand is the room all the needs take together, and unit the least
-	// that any offer charges for one core, one MiB and one GPU.
+	// that any offer charges for one core, one MiB and one GPU share.
 	demand size
 	unit   [3]float64
 
@@ -217,14 +245,18 @@ type solver struct {
 }
 
 func newSolver(needs []scheduler.MachineNeed, offers []*candidate) *solver {
-	s := &solver{offers: offers}
+	return newSolverWithSharing(needs, offers, 1)
+}
+
+func newSolverWithSharing(needs []scheduler.MachineNeed, offers []*candidate, gpuShare types.GPUShareMultiplier) *solver {
+	s := &solver{gpuShare: gpuShare, offers: offers}
 	needs = slices.Clone(needs)
 	slices.SortFunc(needs, scheduler.MachineNeed.Compare)
 	least := 0.0 // of a need of the last kind
 	for _, need := range needs {
 		if n := len(s.needs); n > 0 && s.needs[n-1].MachineNeed == need {
 			s.needs[n-1].count++
-		} else if takers := slices.DeleteFunc(slices.Clone(offers), func(offer *candidate) bool { return !holds(offer.Offer, need) }); len(takers) > 0 {
+		} else if takers := slices.DeleteFunc(slices.Clone(offers), func(offer *candidate) bool { return !holdsWithSharing(offer.Offer, need, gpuShare) }); len(takers) > 0 {
 			cheapest := slices.MinFunc(takers, func(a, b *candidate) int { return cmp.Compare(a.price(), b.price()) })
 			kind := weighed{MachineNeed: need, count: 1, worth: cheapest.price()}
 			least = kind.on(slices.MinFunc(takers, func(a, b *candidate) int { return cmp.Compare(kind.on(a), kind.on(b)) }))
@@ -237,12 +269,12 @@ func newSolver(needs []scheduler.MachineNeed, offers []*candidate) *solver {
 	for i := range s.unit {
 		s.unit[i] = math.Inf(1)
 		for _, offer := range offers {
-			if room := roomOf(offer.Offer)[i]; room > 0 {
+			if room := roomOfWithSharing(offer.Offer, gpuShare)[i]; room > 0 {
 				s.unit[i] = min(s.unit[i], offer.price()/float64(room))
 			}
 		}
 	}
-	s.best = place(s.needs)
+	s.best = placeWithSharing(s.needs, gpuShare)
 	return s
 }
 
@@ -261,15 +293,15 @@ func (s *solver) run(left headroom) {
 // whatever order it is put together: the plans that start with an offer have
 // every later offer to add, and none of the earlier.
 func (s *solver) search(bought, offers []*candidate, left headroom, turns int) (all bool) {
-	here := place(s.needs, bought...)
+	here := placeWithSharing(s.needs, s.gpuShare, bought...)
 	if s.steps += len(s.needs) * (1 + len(bought) + len(offers)); here.better(s.best) {
 		s.best = here
 	}
 	spent, have := 0.0, size{}
 	for _, machine := range bought {
-		spent, have = spent+machine.price(), have.with(1, roomOf(machine.Offer))
+		spent, have = spent+machine.price(), have.with(1, roomOfWithSharing(machine.Offer, s.gpuShare))
 	}
-	offers, all = rank(offers, here, left), true
+	offers, all = rankWithSharing(offers, here, left, s.gpuShare), true
 	for n := range offers {
 		// The most promising comes last, so that a turn is taken as early in
 		// a plan as it can be: that is where it changes most.
@@ -278,7 +310,7 @@ func (s *solver) search(bought, offers []*candidate, left headroom, turns int) (
 		// room that is then still lacking, and each need where it suits it
 		// best. One that cannot beat a plan with room for everything is not
 		// looked at.
-		floor := spent + offers[i].price() + s.lacks(have.with(1, roomOf(offers[i].Offer))) + s.least
+		floor := spent + offers[i].price() + s.lacks(have.with(1, roomOfWithSharing(offers[i].Offer, s.gpuShare))) + s.least
 		if s.best.without == 0 && floor >= s.best.cost {
 			continue
 		}
@@ -313,6 +345,10 @@ func (s *solver) lacks(have size) float64 {
 // here on, and of such the one whose next machine costs least for the worth
 // of the work it takes.
 func rank(offers []*candidate, bought plan, left headroom) []*candidate {
+	return rankWithSharing(offers, bought, left, 1)
+}
+
+func rankWithSharing(offers []*candidate, bought plan, left headroom, gpuShare types.GPUShareMultiplier) []*candidate {
 	type ranked struct {
 		*candidate
 		without int
@@ -332,7 +368,7 @@ func rank(offers []*candidate, bought plan, left headroom) []*candidate {
 		if most <= 0 {
 			continue
 		}
-		next := place(bought.waiting, offer)
+		next := placeWithSharing(bought.waiting, gpuShare, offer)
 		r := ranked{candidate: offer, without: bought.without, each: math.Inf(1)}
 		if takes := bought.without - next.without; takes > 0 {
 			r.without, r.each = max(0, bought.without-takes*min(most, bought.without)), next.cost/(bought.worth-next.worth)

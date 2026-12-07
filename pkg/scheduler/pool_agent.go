@@ -62,6 +62,7 @@ type agentMachineWorker struct {
 	memory               int64
 	gpu                  string
 	gpuCount             uint32
+	gpuShareMultiplier   types.GPUShareMultiplier
 	poolName             string
 	poolSelector         string
 	machineID            string
@@ -393,6 +394,27 @@ func (wpc *AgentWorkerPoolController) machineSchedulable(machine *compute.AgentT
 		machine.PoolName == wpc.poolName()
 }
 
+func (wpc *AgentWorkerPoolController) effectiveWorkerGPUShareMultiplier(worker *types.Worker) types.GPUShareMultiplier {
+	if worker != nil && worker.GpuShareMultiplier > 0 {
+		return worker.GpuShareMultiplier
+	}
+	return wpc.workerPoolConfig.GPUShareMultiplier
+}
+
+// shouldPreserveLiveGPU reports whether a live/pending/transiently-disabled
+// worker is running under a different GPU share multiplier than the pool's
+// current spec (so its TotalGpuCount and GpuShareMultiplier must be preserved
+// until ToggleWorkerAvailable acknowledges a rollout restart).
+func (wpc *AgentWorkerPoolController) shouldPreserveLiveGPU(worker *types.Worker, spec agentMachineWorker) bool {
+	if worker == nil || worker.TotalGpuCount == 0 {
+		return false
+	}
+	if worker.GpuShareMultiplier > 0 {
+		return worker.GpuShareMultiplier.Effective() != spec.gpuShareMultiplier.Effective()
+	}
+	return spec.gpuShareMultiplier.Enabled() && worker.TotalGpuCount < spec.gpuCount
+}
+
 func (wpc *AgentWorkerPoolController) machineCanFit(machine *compute.AgentTokenState, cpu int64, memory int64, gpuType string, gpuCount uint32) bool {
 	if machine == nil {
 		return false
@@ -401,8 +423,9 @@ func (wpc *AgentWorkerPoolController) machineCanFit(machine *compute.AgentTokenS
 	if err != nil {
 		return false
 	}
-	availableCPU, availableMemory, availableGPU := wpc.machineAvailableCapacity(machine, worker)
-	if availableCPU < cpu || availableMemory < memory || availableGPU < gpuCount {
+	availableCPU, availableMemory, availableGPU, totalGPU := wpc.machineCapacity(machine, worker)
+	if availableCPU < cpu || availableMemory < memory ||
+		!wpc.effectiveWorkerGPUShareMultiplier(worker).GuaranteedFit(totalGPU, availableGPU, gpuCount) {
 		return false
 	}
 	if gpuCount == 0 {
@@ -420,24 +443,33 @@ func (wpc *AgentWorkerPoolController) machineCanFit(machine *compute.AgentTokenS
 }
 
 func (wpc *AgentWorkerPoolController) machineAvailableCapacity(machine *compute.AgentTokenState, worker *types.Worker) (int64, int64, uint32) {
+	cpu, mem, gpu, _ := wpc.machineCapacity(machine, worker)
+	return cpu, mem, gpu
+}
+
+func (wpc *AgentWorkerPoolController) machineCapacity(machine *compute.AgentTokenState, worker *types.Worker) (int64, int64, uint32, uint32) {
 	capacity := wpc.agentMachineWorker(machine)
 	if worker == nil {
-		return capacity.cpu, capacity.memory, capacity.gpuCount
+		return capacity.cpu, capacity.memory, capacity.gpuCount, capacity.gpuCount
 	}
 	switch worker.Status {
 	case types.WorkerStatusAvailable:
 		// Capacity held by evictable containers is reclaimable, so it counts
 		// as available for the serverless requests that decide provisioning.
-		return worker.FreeCpu + worker.EvictableCpu, worker.FreeMemory + worker.EvictableMemory, worker.FreeGpuCount + worker.EvictableGpuCount
+		return worker.FreeCpu + worker.EvictableCpu, worker.FreeMemory + worker.EvictableMemory, worker.FreeGpuCount + worker.EvictableGpuCount, worker.TotalGpuCount
 	case types.WorkerStatusPending:
-		return worker.TotalCpu, worker.TotalMemory, worker.TotalGpuCount
+		return worker.TotalCpu, worker.TotalMemory, worker.TotalGpuCount, worker.TotalGpuCount
 	case types.WorkerStatusDisabled:
 		if worker.CordonRequested || worker.RolloutGeneration != "" {
-			return 0, 0, 0
+			return 0, 0, 0, 0
 		}
-		return capacity.cpu, capacity.memory, capacity.gpuCount
+		gpuCount := capacity.gpuCount
+		if wpc.shouldPreserveLiveGPU(worker, capacity) {
+			gpuCount = worker.TotalGpuCount
+		}
+		return capacity.cpu, capacity.memory, gpuCount, gpuCount
 	default:
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 }
 
@@ -480,7 +512,23 @@ func (wpc *AgentWorkerPoolController) ensureMachineWorker(machine *compute.Agent
 		spec.preemptable = wpc.preemptable(bought)
 	}
 	if worker != nil {
+		// Do not live-inflate or prematurely mutate GPU shares on a live, pending,
+		// or transiently disabled worker whose running process may still hold the
+		// previous GPUShareMultiplier; ToggleWorkerAvailable updates TotalGpuCount
+		// and GpuShareMultiplier atomically once the restarted worker generation
+		// starts up with the new multiplier.
+		preserveLiveGPU := wpc.shouldPreserveLiveGPU(worker, spec)
+		prevTotalGPU, prevFreeGPU, prevShareMult := worker.TotalGpuCount, worker.FreeGpuCount, worker.GpuShareMultiplier
 		spec.applyToWorker(worker)
+		if preserveLiveGPU {
+			worker.TotalGpuCount = prevTotalGPU
+			worker.FreeGpuCount = prevFreeGPU
+			if prevShareMult > 0 {
+				worker.GpuShareMultiplier = prevShareMult
+			} else {
+				worker.GpuShareMultiplier = 1
+			}
+		}
 		if worker.CordonRequested || worker.RolloutGeneration != "" {
 			worker.Status = types.WorkerStatusDisabled
 			return worker, wpc.workerRepo.AddWorker(worker)
@@ -490,10 +538,21 @@ func (wpc *AgentWorkerPoolController) ensureMachineWorker(machine *compute.Agent
 		}
 		// A disabled worker without durable cordon/rollout intent was disabled
 		// by transient health reconciliation. Recreate it as pending while
-		// preserving the last acknowledged runtime generation.
+		// preserving the last acknowledged runtime generation and live GPU
+		// sharing configuration until a rollout restarts the worker container.
 		next := spec.worker()
+		next.ResourceVersion = worker.ResourceVersion
 		if worker.BuildVersion != "" {
 			next.BuildVersion = worker.BuildVersion
+		}
+		if preserveLiveGPU {
+			next.TotalGpuCount = prevTotalGPU
+			next.FreeGpuCount = prevTotalGPU
+			if prevShareMult > 0 {
+				next.GpuShareMultiplier = prevShareMult
+			} else {
+				next.GpuShareMultiplier = 1
+			}
 		}
 		if err := wpc.workerRepo.AddWorker(next); err != nil {
 			return nil, err
@@ -535,6 +594,7 @@ func (wpc *AgentWorkerPoolController) machineWorkerSpec(machineID string, cpu, m
 		memory:               memory,
 		gpu:                  gpu,
 		gpuCount:             wpc.workerPoolConfig.GPUShareMultiplier.Schedulable(gpuCount),
+		gpuShareMultiplier:   types.GPUShareMultiplier(wpc.workerPoolConfig.GPUShareMultiplier.Effective()),
 		poolName:             wpc.poolName(),
 		poolSelector:         wpc.name,
 		machineID:            machineID,
@@ -588,6 +648,7 @@ func (m agentMachineWorker) applyToWorker(worker *types.Worker) {
 	}
 
 	worker.Gpu = m.gpu
+	worker.GpuShareMultiplier = m.gpuShareMultiplier
 	worker.WorkspaceId = m.workspaceID
 	worker.ControlPlaneManaged = m.controlPlaneManaged
 	worker.PoolName = m.poolName
@@ -761,11 +822,26 @@ type MachineNeed struct {
 	HoursLost float64
 }
 
+// EffectiveGPUShares returns the schedulable GPU share units consumed by this
+// need on a worker (falling back to GPUCount when GPUShares is unset).
+func (n MachineNeed) EffectiveGPUShares() uint32 {
+	if n.GPUShares > 0 {
+		return n.GPUShares
+	}
+	return n.GPUCount
+}
+
 // Compare orders needs by how hard it is to find them room, the hardest
 // first: work that may not be interrupted, then the biggest.
 func (n MachineNeed) Compare(other MachineNeed) int {
-	return cmp.Or(compareBool(other.OnDemand, n.OnDemand), cmp.Compare(other.GPUCount, n.GPUCount), cmp.Compare(other.Memory, n.Memory),
-		cmp.Compare(other.CPU, n.CPU), cmp.Compare(other.HoursLost, n.HoursLost))
+	return cmp.Or(
+		compareBool(other.OnDemand, n.OnDemand),
+		cmp.Compare(other.GPUCount, n.GPUCount),
+		cmp.Compare(other.EffectiveGPUShares(), n.EffectiveGPUShares()),
+		cmp.Compare(other.Memory, n.Memory),
+		cmp.Compare(other.CPU, n.CPU),
+		cmp.Compare(other.HoursLost, n.HoursLost),
+	)
 }
 
 // ProvisionedMachine is a machine that a pool bought.

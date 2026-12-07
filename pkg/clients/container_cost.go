@@ -51,9 +51,10 @@ type ContainerCostRequest struct {
 	WorkspaceId string `json:"workspace_id,omitempty"`
 	Cpu         int64  `json:"cpu"`
 	Memory      int64  `json:"memory"`
-	Gpu         string `json:"gpu"`
-	GpuCount    uint32 `json:"gpu_count"`
-	Sandbox     bool   `json:"sandbox"`
+	Gpu                string `json:"gpu"`
+	GpuCount           uint32 `json:"gpu_count"`
+	GpuShareMultiplier uint32 `json:"gpu_share_multiplier,omitempty"`
+	Sandbox            bool   `json:"sandbox"`
 	VM          bool   `json:"vm,omitempty"`
 
 	CPUTier    types.CPUTier `json:"cpu_tier,omitempty"`
@@ -100,6 +101,10 @@ func NewContainerCostClient(config types.ContainerCostHookConfig) *ContainerCost
 // GetContainerCostQuote caches by workspace, stub kind and resources for five minutes (or valid_until).
 // A failed refresh returns the last good quote and retries on a later lookup.
 func (c *ContainerCostClient) GetContainerCostQuote(ctx context.Context, request *types.ContainerRequest) (ContainerCostQuote, error) {
+	return c.GetContainerCostQuoteWithGPUShare(ctx, request, 0)
+}
+
+func (c *ContainerCostClient) GetContainerCostQuoteWithGPUShare(ctx context.Context, request *types.ContainerRequest, gpuShareMultiplier uint32) (ContainerCostQuote, error) {
 	if c == nil {
 		return ContainerCostQuote{}, fmt.Errorf("container cost client is not configured")
 	}
@@ -107,13 +112,18 @@ func (c *ContainerCostClient) GetContainerCostQuote(ctx context.Context, request
 		return ContainerCostQuote{}, fmt.Errorf("container cost request is nil")
 	}
 
+	var shareMult uint32
+	if gpuShareMultiplier > 1 {
+		shareMult = gpuShareMultiplier
+	}
 	key := ContainerCostRequest{
 		WorkspaceId: request.WorkspaceId,
 		Cpu:         request.Cpu, Memory: request.Memory,
 		Gpu: strings.TrimSpace(request.Gpu), GpuCount: request.GpuCount,
-		Sandbox: request.Stub.Type.Kind() == types.StubTypeSandbox,
-		VM:      request.Stub.Type.Kind() == types.StubTypeVM,
-		CPUTier: request.CPUTier(),
+		GpuShareMultiplier: shareMult,
+		Sandbox:            request.Stub.Type.Kind() == types.StubTypeSandbox,
+		VM:                 request.Stub.Type.Kind() == types.StubTypeVM,
+		CPUTier:            request.CPUTier(),
 	}
 	if key.CPUTier != "" {
 		// Billing keeps the price each tiered stub was first quoted at.

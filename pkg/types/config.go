@@ -47,6 +47,13 @@ func (c AppConfig) Validate() error {
 		if err := pool.Validate(); err != nil {
 			return fmt.Errorf("worker pool %q: %w", name, err)
 		}
+		effectiveRuntime := pool.ContainerRuntime
+		if effectiveRuntime == "" {
+			effectiveRuntime = c.Worker.ContainerRuntime
+		}
+		if pool.GPUShareMultiplier.Enabled() && effectiveRuntime == ContainerRuntimeMicroVM.String() {
+			return fmt.Errorf("worker pool %q: gpuShareMultiplier is not supported with the microvm runtime", name)
+		}
 		if stalledAfter := time.Duration(pool.StalledAfter); pendingLimit > 0 && stalledAfter >= pendingLimit {
 			return fmt.Errorf("worker pool %q: stalledAfter is %s, but a worker that is still Pending after %s is removed (worker.cleanupPendingWorkerAgeLimit), so the pool would never count as stalled",
 				name, stalledAfter, pendingLimit)
@@ -910,11 +917,20 @@ func (c WorkerPoolConfig) Validate() error {
 		return err
 	}
 	if c.GPUShareMultiplier.Enabled() {
+		if strings.TrimSpace(c.GPUType) == "" {
+			return fmt.Errorf("gpuShareMultiplier requires gpuType to be set")
+		}
 		if c.GPUVirtualized {
 			return fmt.Errorf("gpuShareMultiplier cannot be combined with gpuVirtualized")
 		}
 		if c.ContainerRuntime == ContainerRuntimeMicroVM.String() {
 			return fmt.Errorf("gpuShareMultiplier is not supported with the microvm runtime")
+		}
+		if c.ManagedEndpoints.Enabled {
+			return fmt.Errorf("gpuShareMultiplier cannot be combined with managedEndpoints")
+		}
+		if c.CRIUEnabled {
+			return fmt.Errorf("gpuShareMultiplier cannot be combined with criuEnabled")
 		}
 	}
 	if err := c.validateAlsoServes(); err != nil {

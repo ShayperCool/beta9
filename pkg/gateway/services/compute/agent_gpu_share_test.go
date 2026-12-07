@@ -54,4 +54,31 @@ func TestAgentWorkerSlotKeepsPhysicalGPUCountAndPropagatesMultiplier(t *testing.
 	assert.Equal(t, uint32(1), protoSlot.GetGpuCount())
 	assert.Equal(t, uint32(4), protoSlot.GetPoolConfig().GetGpuShareMultiplier())
 	assert.True(t, protoSlot.GetPoolConfig().GetGpuShareComputeLimit())
+
+	// Normalizing 0 vs 1 multiplier (and compute limit when not sharing) must
+	// yield the exact same slot generation so no spurious rollout occurs.
+	slotUnset := agentWorkerSlotState(types.AppConfig{}, agentState, worker, types.WorkerPoolConfig{
+		Mode: types.PoolModeExternal, GPUType: "L4", ContainerRuntime: types.ContainerRuntimeRunc.String(),
+	}, "tok-id", "tok-hash")
+	slotOne := agentWorkerSlotState(types.AppConfig{}, agentState, worker, types.WorkerPoolConfig{
+		Mode: types.PoolModeExternal, GPUType: "L4", ContainerRuntime: types.ContainerRuntimeRunc.String(),
+		GPUShareMultiplier: 1, GPUShareComputeLimit: true,
+	}, "tok-id", "tok-hash")
+	require.NoError(t, setAgentWorkerSlotGeneration(slotUnset))
+	require.NoError(t, setAgentWorkerSlotGeneration(slotOne))
+	assert.Equal(t, slotUnset.Generation, slotOne.Generation)
+
+	// When agentState.GPUCount is 0, fallback must convert shared worker.TotalGpuCount to physical GPUs,
+	// preferring worker.GpuShareMultiplier over poolConfig.GPUShareMultiplier.
+	agentNoCount := *agentState
+	agentNoCount.GPUCount = 0
+	slotFallback := agentWorkerSlotState(types.AppConfig{}, &agentNoCount, worker, poolCfg, "tok-id", "tok-hash")
+	assert.Equal(t, uint32(1), slotFallback.GPUCount)
+
+	workerWithShare := *worker
+	workerWithShare.GpuShareMultiplier = 4
+	slotWorkerShareFallback := agentWorkerSlotState(types.AppConfig{}, &agentNoCount, &workerWithShare, types.WorkerPoolConfig{
+		Mode: types.PoolModeExternal, GPUType: "L4", ContainerRuntime: types.ContainerRuntimeRunc.String(),
+	}, "tok-id", "tok-hash")
+	assert.Equal(t, uint32(1), slotWorkerShareFallback.GPUCount)
 }

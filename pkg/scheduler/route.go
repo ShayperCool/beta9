@@ -186,6 +186,12 @@ func poolCanRun(pool *WorkerPool, query routeQuery) bool {
 		return false
 	case !query.tier.MatchesPool(config):
 		return false
+	case request.RequiresGPU() && config.GPUShareMultiplier.Enabled() &&
+		gpuCountForScheduling(request) > config.GPUShareMultiplier.Effective() &&
+		gpuCountForScheduling(request)%config.GPUShareMultiplier.Effective() != 0:
+		// Multi-GPU requests on shared pools must be a whole multiple of the
+		// pool's GPUShareMultiplier (workers reject fractional multi-GPU splits).
+		return false
 	}
 
 	// A checkpoint restores only on the accelerator it was taken on. An agent

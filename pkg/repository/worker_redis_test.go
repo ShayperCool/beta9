@@ -356,6 +356,400 @@ func TestWorkerStartupAcknowledgesPublishedImage(t *testing.T) {
 	}
 }
 
+func TestToggleWorkerAvailableUpdatesSharedGPUCapacityOnRollout(t *testing.T) {
+	rdb, err := NewRedisClientForTest()
+	require.NoError(t, err)
+	repo := NewWorkerRedisRepository(rdb, types.WorkerConfig{ImageTag: "gateway-desired", CleanupPendingWorkerAgeLimit: time.Minute})
+
+	worker := &types.Worker{
+		Id:            "agent-gpu-worker",
+		WorkspaceId:   "admin",
+		PoolName:      "gpu-shared",
+		MachineId:     "machine-gpu",
+		Status:        types.WorkerStatusAvailable,
+		BuildVersion:  "v1",
+		TotalCpu:      8000,
+		FreeCpu:       8000,
+		TotalMemory:   16384,
+		FreeMemory:    16384,
+		Gpu:           "L4",
+		TotalGpuCount: 1,
+		FreeGpuCount:  1,
+	}
+	require.NoError(t, repo.AddWorker(worker))
+	require.NoError(t, NewComputeRedisRepository(rdb).SaveAgentTokenState(context.Background(), &compute.AgentTokenState{
+		WorkspaceID: worker.WorkspaceId, PoolName: worker.PoolName, MachineID: worker.MachineId,
+		Schedulable: true, LastHeartbeatAt: time.Now(),
+	}, time.Hour))
+
+	// Capture a pre-rollout snapshot (RolloutGeneration == "") before rollout begins.
+	stalePreRollout, err := repo.GetWorkerById(worker.Id)
+	require.NoError(t, err)
+	require.Empty(t, stalePreRollout.RolloutGeneration)
+	require.Equal(t, uint32(1), stalePreRollout.TotalGpuCount)
+
+	// Rollout from 1x -> 4x GPU sharing: slot carries physical GPUCount=1 and pool_config.gpu_share_multiplier=4.
+	_, err = repo.PrepareWorkerRollout(worker.Id, "gen-4x")
+	require.NoError(t, err)
+	staleDuringRollout, err := repo.GetWorkerById(worker.Id)
+	require.NoError(t, err)
+	require.Equal(t, "gen-4x", staleDuringRollout.RolloutGeneration)
+	require.Equal(t, uint32(1), staleDuringRollout.TotalGpuCount)
+
+	slotKey := common.RedisKeys.ComputeAgentSlot(worker.WorkspaceId, worker.PoolName, worker.MachineId, worker.Id)
+	slot4x, err := json.Marshal(compute.AgentWorkerSlotState{
+		WorkerID:    worker.Id,
+		Generation:  "gen-4x",
+		WorkerImage: "registry/worker:v2",
+		GPUCount:    1,
+		PoolConfig:  &types.WorkerPoolConfig{GPUShareMultiplier: 4},
+	})
+	require.NoError(t, err)
+	require.NoError(t, rdb.Set(context.Background(), slotKey, string(slot4x), 0).Err())
+
+	require.NoError(t, repo.ToggleWorkerAvailable(worker.Id, "gen-4x"))
+	state, err := repo.GetWorkerById(worker.Id)
+	require.NoError(t, err)
+	require.Equal(t, types.WorkerStatusAvailable, state.Status)
+	require.Equal(t, uint32(4), state.TotalGpuCount)
+	require.Equal(t, uint32(4), state.FreeGpuCount)
+	require.Equal(t, types.GPUShareMultiplier(4), state.GpuShareMultiplier)
+
+	// Both a stale during-rollout snapshot and a stale pre-rollout snapshot must NOT revert TotalGpuCount.
+	for _, stale := range []*types.Worker{staleDuringRollout, stalePreRollout} {
+		require.NoError(t, repo.AddWorker(stale))
+		state, err = repo.GetWorkerById(worker.Id)
+		require.NoError(t, err)
+		require.Equal(t, types.WorkerStatusAvailable, state.Status)
+		require.Equal(t, uint32(4), state.TotalGpuCount)
+		require.Equal(t, uint32(4), state.FreeGpuCount)
+	}
+
+	// Rollout back from 4x -> 1x while cordoned: FreeGpuCount must reconcile to 1
+	// immediately even though Status remains Disabled (never leaving FreeGpuCount > TotalGpuCount).
+	require.NoError(t, repo.SetWorkerCordon(worker.Id, true))
+	_, err = repo.PrepareWorkerRollout(worker.Id, "gen-1x")
+	require.NoError(t, err)
+	staleCordonedRollout, err := repo.GetWorkerById(worker.Id)
+	require.NoError(t, err)
+	require.True(t, staleCordonedRollout.CordonRequested)
+	require.Equal(t, "gen-1x", staleCordonedRollout.RolloutGeneration)
+	require.Equal(t, uint32(4), staleCordonedRollout.TotalGpuCount)
+
+	slot1x, err := json.Marshal(compute.AgentWorkerSlotState{
+		WorkerID:    worker.Id,
+		Generation:  "gen-1x",
+		WorkerImage: "registry/worker:v3",
+		GPUCount:    1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, rdb.Set(context.Background(), slotKey, string(slot1x), 0).Err())
+
+	require.NoError(t, repo.ToggleWorkerAvailable(worker.Id, "gen-1x"))
+	state, err = repo.GetWorkerById(worker.Id)
+	require.NoError(t, err)
+	require.Equal(t, types.WorkerStatusDisabled, state.Status)
+	require.Equal(t, uint32(1), state.TotalGpuCount)
+	require.Equal(t, uint32(1), state.FreeGpuCount)
+
+	// A stale cordoned rollout snapshot arriving after ToggleWorkerAvailable must NOT revert 1 back to 4
+	// or leave a stale GpuShareMultiplier=4 on the rolled-back 1x worker.
+	require.NoError(t, repo.AddWorker(staleCordonedRollout))
+	state, err = repo.GetWorkerById(worker.Id)
+	require.NoError(t, err)
+	require.Equal(t, types.WorkerStatusDisabled, state.Status)
+	require.Equal(t, uint32(1), state.TotalGpuCount)
+	require.Equal(t, uint32(1), state.FreeGpuCount)
+	require.Equal(t, types.GPUShareMultiplier(1), state.GpuShareMultiplier)
+}
+
+func TestScheduleContainerRequestsEnforcesSharedGPUFragmentationAndEviction(t *testing.T) {
+	ctx := context.Background()
+	rdb, err := NewRedisClientForTest()
+	require.NoError(t, err)
+	repo := NewWorkerRedisRepositoryForTest(rdb)
+
+	// 2-GPU 4x shared worker (Total=8, Free=2, Evictable=2):
+	// 4 non-evictable shares + 2 evictable shares running -> Free=2, Evictable=2.
+	worker := &types.Worker{
+		Id:                 "w-2gpu-shared",
+		PoolName:           "gpu-shared",
+		Status:             types.WorkerStatusAvailable,
+		Gpu:                "L4",
+		TotalCpu:           16000,
+		FreeCpu:            8000,
+		TotalMemory:        32768,
+		FreeMemory:         16384,
+		TotalGpuCount:      8,
+		FreeGpuCount:       2,
+		EvictableGpuCount:  2,
+		GpuShareMultiplier: 4,
+	}
+	require.NoError(t, repo.AddWorker(worker))
+
+	// Register 4 non-evictable shares + 2 evictable shares on the worker so reconcile keeps Free=2, Evictable=2.
+	for _, st := range []*types.ContainerState{
+		{ContainerId: "fixed-a", WorkerId: worker.Id, Status: types.ContainerStatusRunning, Cpu: 2000, Memory: 4096, Gpu: "L4", GpuCount: 3},
+		{ContainerId: "fixed-b", WorkerId: worker.Id, Status: types.ContainerStatusRunning, Cpu: 2000, Memory: 4096, Gpu: "L4", GpuCount: 1},
+		{ContainerId: "victim-evictable", WorkerId: worker.Id, Status: types.ContainerStatusRunning, Cpu: 2000, Memory: 4096, Gpu: "L4", GpuCount: 2, Evictable: true, DrainSeconds: 15},
+	} {
+		key := common.RedisKeys.SchedulerContainerState(st.ContainerId)
+		require.NoError(t, rdb.HSet(ctx, key, common.ToSlice(st)).Err())
+		require.NoError(t, rdb.SAdd(ctx, common.RedisKeys.SchedulerContainerWorkerIndex(worker.Id), key).Err())
+	}
+	require.NoError(t, repo.AddWorker(worker))
+	current, err := repo.GetWorkerById(worker.Id)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), current.FreeGpuCount)
+	require.Equal(t, uint32(2), current.EvictableGpuCount)
+
+	// Incoming 2-share request (MayEvict == true): FreeGpuCount (2) >= req (2)
+	// but MinFreeForGuaranteedFit(8, 2) == 3, so ScheduleContainerRequests MUST
+	// evict victim-evictable and attach it to EvictContainerIds.
+	req2 := &types.ContainerRequest{
+		ContainerId: "incoming-2share",
+		Cpu:         1000,
+		Memory:      2048,
+		Gpu:         "L4",
+		GpuCount:    2,
+	}
+	require.NoError(t, rdb.HSet(ctx, common.RedisKeys.SchedulerContainerState(req2.ContainerId),
+		common.ToSlice(&types.ContainerState{ContainerId: req2.ContainerId, Status: types.ContainerStatusPending})).Err())
+	require.NoError(t, repo.ScheduleContainerRequests(current, []*types.ContainerRequest{req2}))
+
+	// Check queued request payload carries EvictContainerIds=["victim-evictable"].
+	rawList, err := rdb.LRange(ctx, common.RedisKeys.SchedulerWorkerRequests(worker.Id), 0, -1)
+	require.NoError(t, err)
+	require.Len(t, rawList, 1)
+	var queuedReq types.ContainerRequest
+	require.NoError(t, json.Unmarshal([]byte(rawList[0]), &queuedReq))
+	require.Equal(t, []string{"victim-evictable"}, queuedReq.EvictContainerIds)
+
+	// Simulate victim-evictable finishing stop and leaving the worker's index so
+	// its 2 shares return to FreeGpuCount -> now Free=2, Evictable=0 (6 non-evictable
+	// shares live). A second 2-share request cannot reach MinFreeForGuaranteedFit(8, 2) == 3
+	// and MUST be rejected instead of committing onto a fragmented worker.
+	victimKey := common.RedisKeys.SchedulerContainerState("victim-evictable")
+	require.NoError(t, rdb.SRem(ctx, common.RedisKeys.SchedulerContainerWorkerIndex(worker.Id), victimKey).Err())
+	require.NoError(t, rdb.Del(ctx, victimKey).Err())
+	currentAfter, err := repo.GetWorkerById(worker.Id)
+	require.NoError(t, err)
+	require.NoError(t, repo.AddWorker(currentAfter))
+	currentAfter, err = repo.GetWorkerById(worker.Id)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), currentAfter.FreeGpuCount)
+	require.Equal(t, uint32(0), currentAfter.EvictableGpuCount)
+
+	req2Second := &types.ContainerRequest{
+		ContainerId: "incoming-2share-second",
+		Cpu:         1000,
+		Memory:      2048,
+		Gpu:         "L4",
+		GpuCount:    2,
+	}
+	require.NoError(t, rdb.HSet(ctx, common.RedisKeys.SchedulerContainerState(req2Second.ContainerId),
+		common.ToSlice(&types.ContainerState{ContainerId: req2Second.ContainerId, Status: types.ContainerStatusPending})).Err())
+	require.Error(t, repo.ScheduleContainerRequests(currentAfter, []*types.ContainerRequest{req2Second}))
+
+	// Verify requestDependencies never credits not-yet-freed victim surplus back into
+	// idle free[2]: when Free=2 and victim1 holds 2 shares, a batch [reqB(2), reqA(1)]
+	// must gate BOTH reqB AND reqA on victim1 draining.
+	deps, _ := requestDependencies(
+		[]queuedContainerRequest{
+			{request: &types.ContainerRequest{ContainerId: "reqB", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 2}},
+			{request: &types.ContainerRequest{ContainerId: "reqA", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 1}},
+		},
+		[3]int64{8000, 16384, 2},
+		[]evictionVictim{{containerID: "victim1", cpu: 2000, memory: 4096, gpu: 2, drainSeconds: 15}},
+		types.GPUShareMultiplier(4),
+		8,
+	)
+	require.Equal(t, []string{"victim1"}, deps["reqB"])
+	require.Equal(t, []string{"victim1"}, deps["reqA"])
+
+	// Verify transitive GPU victim propagation on multi-GPU shared workers:
+	// when [req1(2), req2(2), req3(1)] evict [victim1(2, 15s), victim2(2, 0s), victim3(1, 0s)],
+	// req3 must also depend on victim1 (and inherit its 15s drain) so req3 cannot unblock early
+	// and fragment physical GPUs before req1/req2 can place.
+	depsTrans, drainsTrans := requestDependencies(
+		[]queuedContainerRequest{
+			{request: &types.ContainerRequest{ContainerId: "req1", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 2}},
+			{request: &types.ContainerRequest{ContainerId: "req2", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 2}},
+			{request: &types.ContainerRequest{ContainerId: "req3", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 1}},
+		},
+		[3]int64{8000, 16384, 0},
+		[]evictionVictim{
+			{containerID: "victim1", cpu: 2000, memory: 4096, gpu: 2, drainSeconds: 15},
+			{containerID: "victim2", cpu: 2000, memory: 4096, gpu: 2, drainSeconds: 0},
+			{containerID: "victim3", cpu: 1000, memory: 2048, gpu: 1, drainSeconds: 0},
+		},
+		types.GPUShareMultiplier(4),
+		8,
+	)
+	require.Contains(t, depsTrans["req3"], "victim1")
+	require.Contains(t, depsTrans["req3"], "victim2")
+	require.Contains(t, depsTrans["req3"], "victim3")
+	require.Equal(t, uint32(15), drainsTrans["req3"])
+
+	// Verify mixed-batch admission parity with Scheduler.reserveWorkerCapacity:
+	// On a 2-GPU 4x worker with Free=5 and Evictable=0, [R1(3, MayEvict), R2(1, !MayEvict)]
+	// must be admitted in delivery order without requesting unnecessary eviction or livelocking.
+	wMixed := &types.Worker{
+		Id:                 "w-shared-mixed",
+		Status:             types.WorkerStatusAvailable,
+		PoolName:           "gpu-shared-pool",
+		Gpu:                "L4",
+		TotalCpu:           16000,
+		FreeCpu:            16000,
+		TotalMemory:        32768,
+		FreeMemory:         32768,
+		TotalGpuCount:      8,
+		FreeGpuCount:       5,
+		GpuShareMultiplier: 4,
+	}
+	require.NoError(t, repo.AddWorker(wMixed))
+	r1Mixed := &types.ContainerRequest{ContainerId: "mixed-fg-3", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 3}
+	r2Mixed := &types.ContainerRequest{ContainerId: "mixed-bg-1", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 1, OpportunisticOnly: true}
+	for _, cid := range []string{r1Mixed.ContainerId, r2Mixed.ContainerId} {
+		require.NoError(t, rdb.HSet(ctx, common.RedisKeys.SchedulerContainerState(cid),
+			common.ToSlice(&types.ContainerState{ContainerId: cid, Status: types.ContainerStatusPending})).Err())
+	}
+	require.NoError(t, repo.ScheduleContainerRequests(wMixed, []*types.ContainerRequest{r1Mixed, r2Mixed}))
+
+	// Verify mixed-batch with Free=4, Evictable=1 (victim1) admits [R1(3, MayEvict), R2(1, !MayEvict)]
+	// and attaches victim1 ONLY to R1 (never to !MayEvict R2).
+	depsMixed, _ := requestDependencies(
+		[]queuedContainerRequest{
+			{request: &types.ContainerRequest{ContainerId: "m-fg-3", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 3}},
+			{request: &types.ContainerRequest{ContainerId: "m-bg-1", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 1, OpportunisticOnly: true}},
+		},
+		[3]int64{8000, 16384, 4},
+		[]evictionVictim{{containerID: "victim1", cpu: 1000, memory: 2048, gpu: 1, drainSeconds: 10}},
+		types.GPUShareMultiplier(4),
+		8,
+	)
+	require.Equal(t, []string{"victim1"}, depsMixed["m-fg-3"])
+	require.Empty(t, depsMixed["m-bg-1"])
+
+	// Verify transient-disable recreation (Disabled -> Pending) preserves live
+	// TotalGpuCount and GpuShareMultiplier until ToggleWorkerAvailable acknowledges
+	// the restarted worker generation (both 1x -> 4x and 4x -> 1x).
+	w1x := &types.Worker{
+		Id:            "w-transient-1x",
+		Status:        types.WorkerStatusDisabled,
+		PoolName:      "gpu-shared-pool",
+		Gpu:           "L4",
+		TotalCpu:      8000,
+		FreeCpu:       8000,
+		TotalMemory:   16384,
+		FreeMemory:    16384,
+		TotalGpuCount: 1,
+		FreeGpuCount:  1,
+	}
+	require.NoError(t, repo.AddWorker(w1x))
+	w1xRecreate := *w1x
+	w1xRecreate.Status = types.WorkerStatusPending
+	w1xRecreate.TotalGpuCount = 4
+	w1xRecreate.FreeGpuCount = 4
+	w1xRecreate.GpuShareMultiplier = 4
+	require.NoError(t, repo.AddWorker(&w1xRecreate))
+	got1x, err := repo.GetWorkerById(w1x.Id)
+	require.NoError(t, err)
+	require.Equal(t, types.WorkerStatusPending, got1x.Status)
+	require.Equal(t, uint32(1), got1x.TotalGpuCount)
+	require.Equal(t, types.GPUShareMultiplier(1), got1x.GpuShareMultiplier)
+
+	w4x := &types.Worker{
+		Id:                 "w-transient-4x",
+		Status:             types.WorkerStatusDisabled,
+		PoolName:           "gpu-shared-pool",
+		Gpu:                "L4",
+		TotalCpu:           8000,
+		FreeCpu:            8000,
+		TotalMemory:        16384,
+		FreeMemory:         16384,
+		TotalGpuCount:      4,
+		FreeGpuCount:       4,
+		GpuShareMultiplier: 4,
+	}
+	require.NoError(t, repo.AddWorker(w4x))
+	w4xRecreate := *w4x
+	w4xRecreate.Status = types.WorkerStatusPending
+	w4xRecreate.TotalGpuCount = 1
+	w4xRecreate.FreeGpuCount = 1
+	w4xRecreate.GpuShareMultiplier = 1
+	require.NoError(t, repo.AddWorker(&w4xRecreate))
+	got4x, err := repo.GetWorkerById(w4x.Id)
+	require.NoError(t, err)
+	require.Equal(t, types.WorkerStatusPending, got4x.Status)
+	require.Equal(t, uint32(4), got4x.TotalGpuCount)
+	require.Equal(t, types.GPUShareMultiplier(4), got4x.GpuShareMultiplier)
+
+	// Verify 1x physical GPU change across transient disable (2 -> 4) with matching ResourceVersion succeeds.
+	w1xResize := &types.Worker{
+		Id:                 "w-1x-resize",
+		Status:             types.WorkerStatusDisabled,
+		PoolName:           "gpu-1x-pool",
+		Gpu:                "L4",
+		TotalCpu:           8000,
+		FreeCpu:            8000,
+		TotalMemory:        16384,
+		FreeMemory:         16384,
+		TotalGpuCount:      2,
+		FreeGpuCount:       2,
+		GpuShareMultiplier: 1,
+	}
+	require.NoError(t, repo.AddWorker(w1xResize))
+	gotResize, err := repo.GetWorkerById(w1xResize.Id)
+	require.NoError(t, err)
+	gotResize.Status = types.WorkerStatusPending
+	gotResize.TotalGpuCount = 4
+	gotResize.FreeGpuCount = 4
+	require.NoError(t, repo.AddWorker(gotResize))
+	gotResizeAfter, err := repo.GetWorkerById(w1xResize.Id)
+	require.NoError(t, err)
+	require.Equal(t, uint32(4), gotResizeAfter.TotalGpuCount)
+
+	// Verify RecoverPendingContainerRequests preserves exact FIFO admission order
+	// ahead of any requests still in the queue (critical for multi-GPU GuaranteedFit).
+	wFIFO := &types.Worker{
+		Id:                 "w-shared-fifo",
+		Status:             types.WorkerStatusAvailable,
+		PoolName:           "gpu-shared-pool",
+		Gpu:                "L4",
+		TotalCpu:           16000,
+		FreeCpu:            16000,
+		TotalMemory:        32768,
+		FreeMemory:         32768,
+		TotalGpuCount:      8,
+		FreeGpuCount:       8,
+		GpuShareMultiplier: 4,
+	}
+	require.NoError(t, repo.AddWorker(wFIFO))
+	fifoReqs := []*types.ContainerRequest{
+		{ContainerId: "fifo-r1-3", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 3},
+		{ContainerId: "fifo-r2-3", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 3},
+		{ContainerId: "fifo-r3-1", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 1},
+		{ContainerId: "fifo-r4-1", Cpu: 1000, Memory: 1024, Gpu: "L4", GpuCount: 1},
+	}
+	for _, r := range fifoReqs {
+		require.NoError(t, rdb.HSet(ctx, common.RedisKeys.SchedulerContainerState(r.ContainerId),
+			common.ToSlice(&types.ContainerState{ContainerId: r.ContainerId, Status: types.ContainerStatusPending})).Err())
+	}
+	require.NoError(t, repo.ScheduleContainerRequests(wFIFO, fifoReqs))
+	// Pop first 2 into pending_requests, leaving r3 and r4 in the queue, then disconnect & recover.
+	firstTwo, err := repo.GetNextContainerRequests(wFIFO.Id, 2)
+	require.NoError(t, err)
+	require.Len(t, firstTwo, 2)
+	require.NoError(t, repo.RecoverPendingContainerRequests(wFIFO.Id))
+	recoveredAll, err := repo.GetNextContainerRequests(wFIFO.Id, 4)
+	require.NoError(t, err)
+	require.Len(t, recoveredAll, 4)
+	require.Equal(t, []string{"fifo-r1-3", "fifo-r2-3", "fifo-r3-1", "fifo-r4-1"}, []string{
+		recoveredAll[0].ContainerId, recoveredAll[1].ContainerId, recoveredAll[2].ContainerId, recoveredAll[3].ContainerId,
+	})
+}
+
 func TestWorkerStartupRequiresPublishedSlot(t *testing.T) {
 	for _, status := range []types.WorkerStatus{types.WorkerStatusPending, types.WorkerStatusAvailable, types.WorkerStatusDisabled} {
 		t.Run(string(status), func(t *testing.T) {

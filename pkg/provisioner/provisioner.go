@@ -883,7 +883,7 @@ func choose(p purchase) (providers.Offer, error) {
 	if len(needs) == 0 {
 		needs = []scheduler.MachineNeed{{}}
 	}
-	if buy := solve(needs, p.candidates(), left); len(buy) > 0 {
+	if buy := solveWithSharing(needs, p.candidates(), left, p.config.GPUShareMultiplier); len(buy) > 0 {
 		return buy[0].Offer, nil
 	}
 
@@ -892,7 +892,7 @@ func choose(p purchase) (providers.Offer, error) {
 	hardest := slices.MinFunc(needs, scheduler.MachineNeed.Compare)
 	overMaxGPUs, overHourly := false, false
 	for _, offer := range selling(p.offers, p.config) {
-		if holds(offer, hardest) {
+		if holdsWithSharing(offer, hardest, p.config.GPUShareMultiplier) {
 			overMaxGPUs = overMaxGPUs || int(offer.GPUCount) > left.gpus
 			overHourly = overHourly || offer.HourlyCostMicros > left.hourlyMicros
 		}
@@ -1095,7 +1095,18 @@ func sells(offer providers.Offer, pool types.WorkerPoolConfig) bool {
 // A machine its provider may take back has none for work that may not be
 // interrupted.
 func holds(offer providers.Offer, need scheduler.MachineNeed) bool {
-	return roomOf(offer).fits(sizeOf(need)) > 0 && !(offer.Spot && need.OnDemand)
+	return holdsWithSharing(offer, need, 1)
+}
+
+func holdsWithSharing(offer providers.Offer, need scheduler.MachineNeed, gpuShare types.GPUShareMultiplier) bool {
+	room := roomOfWithSharing(offer, gpuShare)
+	if room.fits(sizeOf(need)) <= 0 || (offer.Spot && need.OnDemand) {
+		return false
+	}
+	if gpuShare.Enabled() && need.EffectiveGPUShares() > 0 {
+		return gpuShare.GuaranteedFit(uint32(room[2]), uint32(room[2]), need.EffectiveGPUShares())
+	}
+	return true
 }
 
 const (

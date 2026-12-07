@@ -1,6 +1,6 @@
 CC ?= gcc
-CFLAGS ?= -O2 -Wall -Wextra -fPIC -pthread
-LDFLAGS ?= -shared -ldl -pthread
+CFLAGS ?= -O2 -Wall -Wextra -fPIC -fvisibility=hidden -pthread
+LDFLAGS ?= -shared -Wl,-Bsymbolic-functions -ldl -pthread
 OUT ?= libbeta9_vgpu.so
 SRCS := vgpu_core.c vgpu_vulkan.c vgpu_gl.c vgpu_cuda.c
 

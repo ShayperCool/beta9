@@ -580,8 +580,25 @@ func (ss *SSHShellService) CreateStandaloneShell(ctx context.Context, in *pb.Cre
 		runRequest.Cpu = max(machineWorker.FreeCpu, defaultContainerCpu)
 		runRequest.Memory = max(machineWorker.FreeMemory, defaultContainerMemory)
 		if machineWorker.FreeGpuCount > 0 && machineWorker.Gpu != "" {
-			runRequest.GpuRequest = []string{machineWorker.Gpu}
-			runRequest.GpuCount = machineWorker.FreeGpuCount
+			gpuShare := machineWorker.GpuShareMultiplier
+			if gpuShare == 0 {
+				if pool, ok := ss.config.Worker.Pools[machineWorker.PoolSelector]; ok && pool.GPUShareMultiplier.Enabled() {
+					gpuShare = pool.GPUShareMultiplier
+				} else if pool, ok := ss.config.Worker.Pools[machineWorker.PoolName]; ok && pool.GPUShareMultiplier.Enabled() {
+					gpuShare = pool.GPUShareMultiplier
+				}
+			}
+			shellGPUCount := machineWorker.FreeGpuCount
+			if gpuShare.Enabled() {
+				shellGPUCount = gpuShare.MaxGuaranteedFit(machineWorker.TotalGpuCount, machineWorker.FreeGpuCount)
+			}
+			if shellGPUCount > 0 {
+				runRequest.GpuRequest = []string{machineWorker.Gpu}
+				runRequest.GpuCount = shellGPUCount
+			} else {
+				runRequest.GpuRequest = nil
+				runRequest.GpuCount = 0
+			}
 		} else {
 			runRequest.GpuRequest = nil
 			runRequest.GpuCount = 0

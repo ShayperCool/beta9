@@ -889,7 +889,7 @@ func (s *Service) ensureAgentWorkerSlot(ctx context.Context, agentState *model.A
 			Status:      string(worker.Status),
 			CPUCount:    agentState.CPUCount,
 			MemoryMB:    uint64(worker.TotalMemory),
-			GPUCount:    worker.TotalGpuCount,
+			GPUCount:    slot.GPUCount,
 			GPUs:        agentState.GPUs,
 			Attrs: map[string]string{
 				"cpu_millicores": fmt.Sprintf("%d", slot.CPU),
@@ -1053,6 +1053,10 @@ func agentWorkerSlotState(config types.AppConfig, agentState *model.AgentTokenSt
 		// worker. Only the scheduler reads the multiplier, so it stays out of the
 		// copy and a new value resizes the running worker instead.
 		poolConfigCopy.CPUShareMultiplier = 0
+		if !poolConfigCopy.GPUShareMultiplier.Enabled() {
+			poolConfigCopy.GPUShareMultiplier = 0
+			poolConfigCopy.GPUShareComputeLimit = false
+		}
 		authoritativePoolConfig = &poolConfigCopy
 		runtimeName = firstNonEmpty(poolConfig.ContainerRuntime, types.ContainerRuntimeRunc.String())
 		if poolConfig.NetworkSlotPoolSize > 0 {
@@ -1067,8 +1071,12 @@ func agentWorkerSlotState(config types.AppConfig, agentState *model.AgentTokenSt
 		cpuAffinityEnforced = &poolConfig.CPUAffinityEnforced
 	}
 	physicalGPUCount := agentState.GPUCount
-	if physicalGPUCount == 0 && !poolConfig.GPUShareMultiplier.Enabled() {
-		physicalGPUCount = worker.TotalGpuCount
+	if physicalGPUCount == 0 && worker.TotalGpuCount > 0 {
+		gpuShare := worker.GpuShareMultiplier
+		if gpuShare == 0 {
+			gpuShare = poolConfig.GPUShareMultiplier
+		}
+		physicalGPUCount = gpuShare.Physical(worker.TotalGpuCount)
 	}
 	return &model.AgentWorkerSlotState{
 		WorkerID:                  worker.Id,

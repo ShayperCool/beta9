@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -113,30 +114,36 @@ func withVolumeCacheEnv(env []string, volumeCacheMapStr string) []string {
 
 func withLDPreload(env []string, libraryPath string) []string {
 	prefix := ldPreloadEnv + "="
-	for i, envVar := range env {
+	var entries []string
+	var collapsed []string
+	for _, envVar := range env {
 		if !strings.HasPrefix(envVar, prefix) {
+			collapsed = append(collapsed, envVar)
 			continue
 		}
-
 		value := strings.TrimPrefix(envVar, prefix)
-		if value == "" {
-			env[i] = prefix + libraryPath
-		} else if !envListContains(value, libraryPath) {
-			env[i] = fmt.Sprintf("%s%s:%s", prefix, value, libraryPath)
+		for _, part := range splitLDPreloadList(value) {
+			if !slices.Contains(entries, part) {
+				entries = append(entries, part)
+			}
 		}
-		return env
 	}
-
-	return append(env, prefix+libraryPath)
+	if !slices.Contains(entries, libraryPath) {
+		entries = append(entries, libraryPath)
+	}
+	return append(collapsed, prefix+strings.Join(entries, ":"))
 }
 
-func envListContains(value string, item string) bool {
-	for _, part := range strings.Split(value, ":") {
-		if part == item {
-			return true
+func splitLDPreloadList(value string) []string {
+	var parts []string
+	for _, field := range strings.FieldsFunc(value, func(r rune) bool {
+		return r == ':' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		if field != "" {
+			parts = append(parts, field)
 		}
 	}
-	return false
+	return parts
 }
 
 func (cm *FileCacheManager) initWorkspace(workspaceName string) (string, error) {

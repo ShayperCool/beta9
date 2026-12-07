@@ -141,6 +141,7 @@ type Worker struct {
 	containerInstances      *common.SafeMap[*ContainerInstance]
 	containerCancels        *common.SafeMap[context.CancelFunc]
 	containerLock           sync.Mutex
+	sharedGPUOrderTail      chan struct{}
 	checkpointCreateLocks   sync.Map
 	containerStartSem       chan struct{}
 	containerStartLimit     int
@@ -218,6 +219,8 @@ type ContainerInstance struct {
 	processManagerReadyMu      sync.RWMutex
 	DeferredCPUQuota           *specs.LinuxCPU
 	CPUSet                     string
+	gpuOrderPrev               chan struct{}
+	gpuOrderDone               chan struct{}
 	RestoreCPUAffinityDeferred bool
 	ProcessManagerReadyOnce    sync.Once
 	ProcessManagerReadyChan    chan struct{}
@@ -715,15 +718,18 @@ func NewWorker() (_ *Worker, err error) {
 	containerNetworkManager := newContainerNetwork(baseContainerNetworkManager, podAddr, persistent, machineID, routeTransport, routeLocalTargetHost)
 	gpuShareMultiplier, err := resolveWorkerGPUShareMultiplier(poolConfig)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	gpuShareComputeLimit, err := resolveWorkerGPUShareComputeLimit(poolConfig)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 
 	var containerGPUManager GPUManager
 	if gpuCount > 0 && !gpuVirtualized && !defaultRuntime.Capabilities().GPU {
+		cancel()
 		return nil, fmt.Errorf("runtime %s has no GPU inventory", defaultRuntime.Name())
 	}
 	if defaultRuntime.Capabilities().CDI {
@@ -824,6 +830,7 @@ func NewWorker() (_ *Worker, err error) {
 		cancel()
 		return nil, err
 	}
+	workerMetrics.gpuShareMultiplier = gpuShareMultiplier
 
 	worker.workerUsageMetrics = workerMetrics
 	worker.containerServer = containerServer
@@ -1049,9 +1056,29 @@ func (s *Worker) reserveContainerInstance(request *types.ContainerRequest) bool 
 	if request.Stub.Type.IsSandbox() {
 		instance.initializeProcessManagerReadiness()
 	}
+	// On shared-GPU workers, chain GPU requests in strict delivery order so a
+	// smaller cached-image request cannot race ahead of an earlier larger
+	// request and fragment physical GPUs before spawn.
+	if s.usesSharedGPUOrder(request) {
+		done := make(chan struct{})
+		instance.gpuOrderPrev = s.sharedGPUOrderTail
+		instance.gpuOrderDone = done
+		s.sharedGPUOrderTail = done
+	}
 	s.containerInstances.Set(request.ContainerId, instance)
 
 	return true
+}
+
+func (s *Worker) usesSharedGPUOrder(request *types.ContainerRequest) bool {
+	if request == nil || !request.RequiresGPU() || s.gpuVirtualizedForRequest(request) {
+		return false
+	}
+	if s.runtime != nil && !s.runtime.Capabilities().GPU {
+		return false
+	}
+	nvidiaMgr, ok := s.gpuManagerForRequest(request).(*ContainerNvidiaManager)
+	return ok && nvidiaMgr != nil && nvidiaMgr.gpuShareMultiplier.Enabled()
 }
 
 // handleContainerRequest handles an individual container request.
@@ -1075,6 +1102,24 @@ func (s *Worker) runContainerRequestWithRunner(
 	log.Info().Str("container_id", containerId).Msg("running container")
 
 	ctx, cancelStartup := context.WithCancel(s.ctx)
+
+	var gpuOrderPrev, gpuOrderDone chan struct{}
+	if instance, exists := s.containerInstances.Get(containerId); exists && instance != nil {
+		gpuOrderPrev = instance.gpuOrderPrev
+		gpuOrderDone = instance.gpuOrderDone
+	}
+	var gpuOrderOnce sync.Once
+	finishGPUOrder := func() {
+		if gpuOrderDone != nil {
+			gpuOrderOnce.Do(func() { close(gpuOrderDone) })
+		}
+	}
+	var gpuOrderHandedOff atomic.Bool
+	defer func() {
+		if !gpuOrderHandedOff.Load() {
+			finishGPUOrder()
+		}
+	}()
 
 	s.registerContainerCancel(containerId, cancelStartup)
 	defer func() {
@@ -1131,17 +1176,47 @@ func (s *Worker) runContainerRequestWithRunner(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// Start reclamation alongside image/mount/spec preparation. The runner
-		// joins this barrier before GPU assignment or starting any process.
-		// The no-victim path has no goroutine, channel or extra repository call.
+		// Start reclamation (and delivery-ordered shared-GPU reservation)
+		// alongside image/mount/spec preparation. The runner joins this barrier
+		// before GPU assignment or starting any process. The no-victim,
+		// non-shared-GPU path has no goroutine, channel or extra repository call.
 		var waitForEviction func() error
-		if len(request.EvictContainerIds) > 0 {
+		needsGPUOrder := gpuOrderDone != nil
+		if len(request.EvictContainerIds) > 0 || needsGPUOrder {
 			evictionRequest := *request
+			hasVictims := len(request.EvictContainerIds) > 0
+			nvidiaMgr, _ := s.gpuManagerForRequest(request).(*ContainerNvidiaManager)
 			done := make(chan struct{})
 			var evictionErr error
+			if needsGPUOrder {
+				gpuOrderHandedOff.Store(true)
+			}
 			go func() {
 				defer close(done)
-				evictionErr = s.evictForRequest(ctx, &evictionRequest)
+				defer finishGPUOrder()
+				if hasVictims {
+					evictionErr = s.evictForRequest(ctx, &evictionRequest)
+					if evictionErr != nil {
+						return
+					}
+				}
+				if needsGPUOrder {
+					if gpuOrderPrev != nil {
+						select {
+						case <-gpuOrderPrev:
+						case <-ctx.Done():
+							evictionErr = ctx.Err()
+							return
+						}
+					}
+					if ctx.Err() != nil {
+						evictionErr = ctx.Err()
+						return
+					}
+					if nvidiaMgr != nil {
+						_, _ = nvidiaMgr.AssignGPUDevices(ctx, request)
+					}
+				}
 			}()
 			waitForEviction = func() error {
 				select {
@@ -1207,6 +1282,9 @@ func (s *Worker) releaseUnclaimedContainer(request *types.ContainerRequest) {
 			instance.signalProcessManagerReadiness(false)
 		}
 		s.containerInstances.Delete(request.ContainerId)
+	}
+	if manager := s.gpuManagerForRequest(request); request != nil && request.RequiresGPU() && manager != nil {
+		manager.UnassignGPUDevices(context.Background(), request.ContainerId)
 	}
 	if s.completedRequests != nil {
 		select {

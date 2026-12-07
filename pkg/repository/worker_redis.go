@@ -297,7 +297,8 @@ for i, raw in ipairs(requests) do
 		end
 		local attempt = redis.call("HINCRBY", state, ARGV[4], 1)
 		local token = assignment .. ":" .. attempt
-		table.insert(pending, {assignment, cjson.encode({delivery_token = token, request = raw})})
+		local seq = redis.call("INCR", KEYS[3])
+		table.insert(pending, {assignment, cjson.encode({delivery_token = token, request = raw, seq = seq})})
 		table.insert(deliveries, raw)
 		table.insert(deliveries, token)
 	end
@@ -307,6 +308,9 @@ if #requests > 0 then
 	redis.call("LTRIM", KEYS[1], #requests, -1)
 	for _, item in ipairs(pending) do
 		redis.call("HSET", KEYS[2], item[1], item[2])
+	end
+	if #pending > 0 then
+		redis.call("EXPIRE", KEYS[3], 86400)
 	end
 end
 return deliveries
@@ -394,7 +398,7 @@ return 1
 
 var recoverPendingContainerRequestsScript = redis.NewScript(`
 local pending = redis.call("HGETALL", KEYS[2])
-local recovered = 0
+local items = {}
 for i = 1, #pending, 2 do
 	local assignment = pending[i]
 	local delivery = cjson.decode(pending[i + 1])
@@ -402,12 +406,15 @@ for i = 1, #pending, 2 do
 	local state = ARGV[1] .. request.container_id
 	if redis.call("HGET", state, "worker_id") == ARGV[2]
 		and redis.call("HGET", state, ARGV[3]) == assignment then
-		redis.call("RPUSH", KEYS[1], delivery.request)
-		recovered = recovered + 1
+		table.insert(items, {seq = tonumber(delivery.seq) or 0, request = delivery.request})
 	end
 end
-redis.call("DEL", KEYS[2])
-return recovered
+table.sort(items, function(a, b) return a.seq > b.seq end)
+for _, item in ipairs(items) do
+	redis.call("LPUSH", KEYS[1], item.request)
+end
+redis.call("DEL", KEYS[2], KEYS[3])
+return #items
 `)
 
 var scheduleContainerRequestsScript = redis.NewScript(`
@@ -595,7 +602,8 @@ func (r *WorkerRedisRepository) addWorker(ctx context.Context, worker *types.Wor
 		}
 	}
 	if oldWorker != nil {
-		incomingControlState := worker.CordonRequested || worker.RolloutGeneration != ""
+		incomingRollout := worker.RolloutGeneration != ""
+		incomingControlState := worker.CordonRequested || incomingRollout
 		oldControlState := oldWorker.CordonRequested || oldWorker.RolloutGeneration != ""
 		// Worker keepalives own host metadata; controller snapshots may be stale.
 		if oldWorker.CheckpointCompatibilityKey != "" {
@@ -613,6 +621,23 @@ func (r *WorkerRedisRepository) addWorker(ctx context.Context, worker *types.Wor
 			// A stale controller snapshot must not reapply a cordon or rollout
 			// after the repository has already cleared it.
 			worker.Status = oldWorker.Status
+		}
+		gpuShareChanged := oldWorker.TotalGpuCount > 0 &&
+			((oldWorker.GpuShareMultiplier > 0 && oldWorker.GpuShareMultiplier.Effective() != worker.GpuShareMultiplier.Effective()) ||
+				(oldWorker.GpuShareMultiplier == 0 && worker.GpuShareMultiplier.Enabled() && oldWorker.TotalGpuCount < worker.TotalGpuCount))
+		if incomingRollout || oldWorker.RolloutGeneration != "" || gpuShareChanged ||
+			(oldWorker.ResourceVersion > 0 && worker.ResourceVersion < oldWorker.ResourceVersion) {
+			// Preserve live/acknowledged TotalGpuCount and GpuShareMultiplier
+			// across rollout and transient-disable transitions until
+			// ToggleWorkerAvailable acknowledges the restarted worker generation.
+			worker.TotalGpuCount = oldWorker.TotalGpuCount
+			if oldWorker.GpuShareMultiplier > 0 {
+				worker.GpuShareMultiplier = oldWorker.GpuShareMultiplier
+			} else if worker.GpuShareMultiplier.Enabled() {
+				worker.GpuShareMultiplier = 1
+			} else {
+				worker.GpuShareMultiplier = oldWorker.GpuShareMultiplier
+			}
 		}
 	}
 
@@ -1128,6 +1153,9 @@ func (r *WorkerRedisRepository) ToggleWorkerAvailable(workerId, generation strin
 		buildVersion := worker.BuildVersion
 		initialStatus := worker.Status
 		agentStartup := generation != "" && worker.MachineId != ""
+		var startupTotalGPU uint32
+		var startupGPUShareMultiplier types.GPUShareMultiplier
+		hasStartupTotalGPU := false
 		if agentStartup {
 			// A persistent worker can restart after a transient health reset has
 			// cleared rollout intent. Its published slot, not this gateway's
@@ -1144,6 +1172,15 @@ func (r *WorkerRedisRepository) ToggleWorkerAvailable(workerId, generation strin
 				return errors.New("worker startup does not match published slot")
 			}
 			buildVersion = types.WorkerImageVersion(slot.WorkerImage, "")
+			if slot.GPUCount > 0 {
+				startupTotalGPU = slot.GPUCount
+				startupGPUShareMultiplier = 1
+				if slot.PoolConfig != nil {
+					startupGPUShareMultiplier = types.GPUShareMultiplier(slot.PoolConfig.GPUShareMultiplier.Effective())
+					startupTotalGPU = slot.PoolConfig.GPUShareMultiplier.Schedulable(slot.GPUCount)
+				}
+				hasStartupTotalGPU = true
+			}
 		}
 		if worker.RolloutGeneration != "" {
 			if generation == "" {
@@ -1181,8 +1218,15 @@ func (r *WorkerRedisRepository) ToggleWorkerAvailable(workerId, generation strin
 		// available or disabled worker. Only pending/rollout transitions above
 		// may change readiness; health reconciliation owns disabled recovery.
 		worker.BuildVersion = buildVersion
+		if hasStartupTotalGPU {
+			if worker.TotalGpuCount != startupTotalGPU || worker.GpuShareMultiplier != startupGPUShareMultiplier {
+				worker.ResourceVersion++
+			}
+			worker.TotalGpuCount = startupTotalGPU
+			worker.GpuShareMultiplier = startupGPUShareMultiplier
+		}
 
-		if worker.Status == types.WorkerStatusAvailable {
+		if worker.Status == types.WorkerStatusAvailable || hasStartupTotalGPU {
 			if err := r.reconcileWorkerCapacity(ctx, worker); err != nil {
 				return err
 			}
@@ -1192,9 +1236,12 @@ func (r *WorkerRedisRepository) ToggleWorkerAvailable(workerId, generation strin
 			"build_version", worker.BuildVersion,
 			"rollout_generation", worker.RolloutGeneration,
 			"rollout_previous_status", "",
+			"resource_version", worker.ResourceVersion,
 			"free_cpu", worker.FreeCpu,
 			"free_memory", worker.FreeMemory,
+			"total_gpu_count", worker.TotalGpuCount,
 			"gpu_count", worker.FreeGpuCount,
+			"gpu_share_multiplier", uint32(worker.GpuShareMultiplier),
 			"evictable_cpu", worker.EvictableCpu,
 			"evictable_memory", worker.EvictableMemory,
 			"evictable_gpu_count", worker.EvictableGpuCount,
@@ -1673,6 +1720,8 @@ func workerFromHash(key string, res map[string]string) *types.Worker {
 			worker.ControlPlaneManaged = boolean(v)
 		case "cpu_tier_protocol":
 			worker.CPUTierProtocol = u32(v)
+		case "gpu_share_multiplier":
+			worker.GpuShareMultiplier = types.GPUShareMultiplier(u32(v))
 		case "created_at":
 			worker.CreatedAt = i64(v)
 		}
@@ -2002,6 +2051,48 @@ func (r *WorkerRedisRepository) ScheduleContainerRequests(worker *types.Worker, 
 			}
 		}
 
+		gpuShare := r.workerGPUShareMultiplier(current)
+		var requiredVictimGPU int64
+		if current.Status == types.WorkerStatusAvailable && gpuShare.Enabled() && gpu > 0 {
+			capacityErr := func() error {
+				base := errors.New("unable to schedule container, worker out of cpu, memory, or gpu")
+				if current.ResourceVersion != worker.ResourceVersion {
+					return errors.Join(ErrWorkerCapacityChanged, base)
+				}
+				return base
+			}
+			// Evaluate GPU placement in exact queued (delivery) order so it
+			// matches reserveWorkerCapacity and the worker's delivery-ordered
+			// GPU reservation. Non-evicting requests must satisfy GuaranteedFit
+			// purely out of remaining idle GPU shares (never relying on victims);
+			// evicting requests compute the victim GPU shares required so every
+			// placement satisfies GuaranteedFit sequentially.
+			remIdleGPU := int64(current.FreeGpuCount)
+			totalUsedGPU := int64(0)
+			for _, item := range queued {
+				reqGPU := gpuCountForCapacity(item.request.Gpu, item.request.GpuRequest, item.request.GpuCount)
+				if reqGPU == 0 {
+					continue
+				}
+				minFree, ok := gpuShare.MinFreeForGuaranteedFit(current.TotalGpuCount, reqGPU)
+				if !ok {
+					return capacityErr()
+				}
+				if !item.request.MayEvict() {
+					if remIdleGPU < int64(minFree) {
+						return capacityErr()
+					}
+					remIdleGPU -= int64(reqGPU)
+				} else {
+					if needEvict := int64(minFree) - (int64(current.FreeGpuCount) - totalUsedGPU); needEvict > requiredVictimGPU {
+						requiredVictimGPU = needEvict
+					}
+					remIdleGPU -= min(max(remIdleGPU, 0), int64(reqGPU))
+				}
+				totalUsedGPU += int64(reqGPU)
+			}
+		}
+
 		// Cover any shortfall by evicting evictable containers on this worker,
 		// but only on behalf of requests that may evict: a batch mixing an
 		// opportunistic replica with a serverless request must still let the
@@ -2009,17 +2100,24 @@ func (r *WorkerRedisRepository) ScheduleContainerRequests(worker *types.Worker, 
 		// has to come out of idle capacity. If it does not fit, the script
 		// rejects the batch on capacity without touching any victim.
 		var victims []evictionVictim
+		deficitGPU := maxInt64(gpu-int64(current.FreeGpuCount), requiredVictimGPU)
 		idleOnlyFits := idleOnlyCPU <= current.FreeCpu && idleOnlyMemory <= current.FreeMemory &&
 			idleOnlyGPU <= int64(current.FreeGpuCount)
 		if len(beneficiaries) > 0 && idleOnlyFits {
 			victims, err = r.selectEvictionVictims(ctx, current,
-				cpu-current.FreeCpu, memory-current.FreeMemory, gpu-int64(current.FreeGpuCount))
+				cpu-current.FreeCpu, memory-current.FreeMemory, deficitGPU)
 			if err != nil {
 				if errors.Is(err, ErrInsufficientEvictableCapacity) && current.ResourceVersion != worker.ResourceVersion {
 					return errors.Join(ErrWorkerCapacityChanged, err)
 				}
 				return err
 			}
+		} else if current.Status == types.WorkerStatusAvailable && gpuShare.Enabled() && requiredVictimGPU > 0 {
+			base := errors.New("unable to schedule container, worker out of cpu, memory, or gpu")
+			if current.ResourceVersion != worker.ResourceVersion {
+				return errors.Join(ErrWorkerCapacityChanged, base)
+			}
+			return base
 		}
 		for _, victim := range victims {
 			victimIDs = append(victimIDs, victim.containerID)
@@ -2036,7 +2134,7 @@ func (r *WorkerRedisRepository) ScheduleContainerRequests(worker *types.Worker, 
 		// Each request depends only on the victims whose capacity it takes;
 		// one that fits idle capacity starts without waiting on any drain.
 		dependencies, drains = requestDependencies(queued,
-			[3]int64{current.FreeCpu, current.FreeMemory, int64(current.FreeGpuCount)}, victims)
+			[3]int64{current.FreeCpu, current.FreeMemory, int64(current.FreeGpuCount)}, victims, gpuShare, current.TotalGpuCount)
 		for index := range queued {
 			queuedRequest := *queued[index].request
 			queuedRequest.Timestamp = scheduledAt
@@ -2224,9 +2322,11 @@ func (r *WorkerRedisRepository) RemoveContainerFromWorker(workerId string, conta
 }
 
 func (r *WorkerRedisRepository) RecoverPendingContainerRequests(workerId string) error {
+	pendingKey := common.RedisKeys.SchedulerWorkerPendingRequests(workerId)
 	return recoverPendingContainerRequestsScript.Run(context.TODO(), r.rdb, []string{
 		common.RedisKeys.SchedulerWorkerRequests(workerId),
-		common.RedisKeys.SchedulerWorkerPendingRequests(workerId),
+		pendingKey,
+		pendingKey + ":seq",
 	}, common.RedisKeys.SchedulerContainerState(""), workerId, schedulerAssignmentIDField).Err()
 }
 
@@ -2237,9 +2337,11 @@ func (r *WorkerRedisRepository) GetNextContainerRequests(workerId string, limit 
 
 	ctx := context.TODO()
 	queueKey := common.RedisKeys.SchedulerWorkerRequests(workerId)
+	pendingKey := common.RedisKeys.SchedulerWorkerPendingRequests(workerId)
 	result, err := reserveWorkerRequestsScript.Run(ctx, r.rdb, []string{
 		queueKey,
-		common.RedisKeys.SchedulerWorkerPendingRequests(workerId),
+		pendingKey,
+		pendingKey + ":seq",
 	}, limit, common.RedisKeys.SchedulerContainerState(""), schedulerAssignmentIDField, schedulerDeliveryAttemptField).Result()
 	if err != nil {
 		return nil, err
